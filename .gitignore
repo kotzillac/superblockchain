@@ -80,3 +80,6 @@ dmypy.json
 
 # cython
 dvm.c
+
+# rocksdb
+db/
