@@ -10,8 +10,8 @@ import unittest
 
 os.environ["DOCHACOIN_DB_PATH"] = tempfile.mkdtemp(prefix="dochacoin-test-")
 
+import chain
 import db
-import main
 import smartcontract as sc
 
 
@@ -69,18 +69,18 @@ class TestDB(unittest.TestCase):
 
 class TestMerkle(unittest.TestCase):
     def test_empty(self):
-        self.assertEqual(main.merkle_root([]), main.ZERO_HASH)
+        self.assertEqual(chain.merkle_root([]), chain.ZERO_HASH)
 
     def test_proofs(self):
         leaves = [b"leaf-%d" % i for i in range(7)]
-        root = main.merkle_root(leaves)
+        root = chain.merkle_root(leaves)
         for i, leaf in enumerate(leaves):
-            self.assertTrue(main.verify_proof(leaf, main.merkle_proof(leaves, i), i, root))
+            self.assertTrue(chain.verify_proof(leaf, chain.merkle_proof(leaves, i), i, root))
 
     def test_tamper_fails(self):
         leaves = [b"a", b"b"]
-        root = main.merkle_root(leaves)
-        self.assertFalse(main.verify_proof(b"evil", main.merkle_proof(leaves, 0), 0, root))
+        root = chain.merkle_root(leaves)
+        self.assertFalse(chain.verify_proof(b"evil", chain.merkle_proof(leaves, 0), 0, root))
 
 
 class TestContracts(unittest.TestCase):
@@ -128,47 +128,47 @@ class TestChain(unittest.TestCase):
     def setUp(self):
         db.close()
         db.DB_PATH = tempfile.mkdtemp(prefix="dochacoin-chain-")
-        main.blockchain.clear()
-        main.mempool.clear()
+        chain.blockchain.clear()
+        chain.mempool.clear()
 
     def tearDown(self):
         db.close()
 
     def test_genesis_and_mine(self):
-        main.loadblockchain()
-        genesis = main.create_genesis()
+        chain.loadblockchain()
+        genesis = chain.create_genesis()
         self.assertEqual(genesis.height, 0)
-        self.assertTrue(main.validate_block(genesis, None))
-        tx = main.Transaction(b"\x01" * 20, b"\x02" * 20, 5)
-        self.assertTrue(main.add_transaction(tx))
-        block = main.mine_once()
+        self.assertTrue(chain.validate_block(genesis, None))
+        tx = chain.Transaction(b"\x01" * 20, b"\x02" * 20, 5)
+        self.assertTrue(chain.add_transaction(tx))
+        block = chain.mine_once()
         self.assertIsNotNone(block)
         self.assertEqual(block.height, 1)
         self.assertEqual(db.get_height(), 1)
-        self.assertEqual(len(main.mempool), 0)
+        self.assertEqual(len(chain.mempool), 0)
 
     def test_tx_block_roundtrip(self):
-        tx = main.Transaction(b"\x01" * 20, b"\x02" * 20, 100, b"info", 2, 5000, b"\x00" * 32)
-        tx2 = main.Transaction.deserialize(tx.serialize())
+        tx = chain.Transaction(b"\x01" * 20, b"\x02" * 20, 100, b"info", 2, 5000, b"\x00" * 32)
+        tx2 = chain.Transaction.deserialize(tx.serialize())
         self.assertEqual(tx2.amount, 100)
         self.assertEqual(tx2.data, tx.data)
-        block = main.Block(transactions=[tx], height=1, timestamp=1)
-        block2 = main.Block.deserialize(block.serialize())
+        block = chain.Block(transactions=[tx], height=1, timestamp=1)
+        block2 = chain.Block.deserialize(block.serialize())
         self.assertEqual(len(block2.transactions), 1)
         self.assertEqual(block2.transactions[0].hash(), tx.hash())
 
     def test_contract_deploy_and_call_in_block(self):
-        main.loadblockchain()
-        main.create_genesis()
+        chain.loadblockchain()
+        chain.create_genesis()
         code = counter_code()
-        deploy = main.Transaction(b"\x01" * 20, b"\x00" * 20, 0, kind=1, data=code)
-        main.add_transaction(deploy)
-        main.mine_once()
+        deploy = chain.Transaction(b"\x01" * 20, b"\x00" * 20, 0, kind=1, data=code)
+        chain.add_transaction(deploy)
+        chain.mine_once()
         address = sc.contract_address(code)
         self.assertEqual(db.read_code(address), code)
-        call = main.Transaction(b"\x01" * 20, address, 0, kind=2, gas=100_000)
-        main.add_transaction(call)
-        main.mine_once()
+        call = chain.Transaction(b"\x01" * 20, address, 0, kind=2, gas=100_000)
+        chain.add_transaction(call)
+        chain.mine_once()
         key = sc.storage_key(address, 0)
         self.assertEqual(db.readbc(key), 1)
 

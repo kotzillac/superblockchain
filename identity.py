@@ -47,6 +47,28 @@ def verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
     return True
 
 
+def _restrict_windows_acl(path: str) -> None:
+    """Best-effort owner-only ACL for the wallet file on Windows.
+
+    ``icacls`` is present on every supported Windows version; a failure here
+    must not make wallet creation fail, so it is swallowed.
+    """
+    try:
+        import subprocess
+
+        user = os.environ.get("USERNAME")
+        if not user:
+            return
+        subprocess.run(
+            ["icacls", path, "/inheritance:r", "/grant:r", f"{user}:F"],
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
 @dataclass
 class Wallet:
     public_key: bytes
@@ -72,11 +94,24 @@ class Wallet:
             format=serialization.PrivateFormat.PKCS8,
             encryption_algorithm=serialization.NoEncryption(),
         )
-        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-        with open(path, "wb") as fh:
-            fh.write(pem)
-        if os.name == "posix":
-            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        directory = os.path.dirname(os.path.abspath(path)) or "."
+        os.makedirs(directory, exist_ok=True)
+        # Create with 0o600 from the start (no chmod window) and never follow a
+        # symlink planted at the wallet path.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fd = None
+                fh.write(pem)
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if os.name == "nt":
+            _restrict_windows_acl(path)
 
     @classmethod
     def load(cls, path: str) -> "Wallet":
