@@ -631,8 +631,11 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
                 continue
         if tx.nonce != expected:
             continue                   # nonce gap: wait for the gap filler
-        if gas + tx.gas > MAX_BLOCK_GAS or len(tx.serialize()) > MAX_TX_SIZE:
-            break                      # block is full; the rest waits
+        if len(tx.serialize()) > MAX_TX_SIZE:
+            rejected.append(tx)        # can never fit any block
+            continue
+        if gas + tx.gas > MAX_BLOCK_GAS:
+            continue                   # does not fit TOGETHER, but later ones may
 
         gas += tx.gas
         nonces[bytes(tx.sender)] = expected + 1

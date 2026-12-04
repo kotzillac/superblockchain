@@ -199,17 +199,42 @@ class TestMempoolPoisoning(unittest.TestCase):
 
     def test_gas_overflow_keeps_transaction_for_next_block(self):
         # A transaction that does not fit this block must not be deleted.
-        tx = chain.Transaction(self.w.address, self.receiver, 1,
+        tx = chain.Transaction(self.w.address, self.receiver, 1, gas=1_000_000,
                                nonce=chain.next_nonce(self.w.address),
                                pubkey=self.w.public_key).signed(self.w)
         self.assertTrue(chain.add_transaction(tx))
-        saved = chain.MAX_TX_SIZE
+        saved = chain.MAX_BLOCK_GAS
         try:
-            chain.MAX_TX_SIZE = 0            # nothing fits this block
+            chain.MAX_BLOCK_GAS = 500_000    # the tx alone is over the block cap
             chain.mine_once(miner=self.w.address)
         finally:
-            chain.MAX_TX_SIZE = saved
+            chain.MAX_BLOCK_GAS = saved
         self.assertIn(tx, chain.mempool, "a valid tx was deleted from the mempool")
+
+    def test_gas_heavy_tx_does_not_block_smaller_ones(self):
+        # A transaction too gas-heavy for this block must be skipped, not
+        # become a head-of-line block for everything after it.
+        z = wallet()
+        chain.mine_once(miner=z.address)                 # fund z
+        heavy = chain.Transaction(z.address, b"\x04" * 20, 1,
+                                  gas=chain.MAX_TX_GAS,
+                                  nonce=chain.next_nonce(z.address),
+                                  pubkey=z.public_key).signed(z)
+        small = chain.Transaction(self.w.address, self.receiver, 1,
+                                  nonce=chain.next_nonce(self.w.address),
+                                  pubkey=self.w.public_key).signed(self.w)
+        self.assertTrue(chain.add_transaction(heavy))
+        self.assertTrue(chain.add_transaction(small))
+        saved = chain.MAX_BLOCK_GAS
+        try:
+            chain.MAX_BLOCK_GAS = chain.MAX_TX_GAS // 2   # heavy alone won't fit
+            mined = chain.mine_once(miner=self.w.address)
+        finally:
+            chain.MAX_BLOCK_GAS = saved
+        self.assertIsNotNone(mined)
+        hashes = {t.hash() for t in mined.transactions}
+        self.assertIn(small.hash(), hashes, "a small tx was blocked behind a heavy one")
+        self.assertIn(heavy, chain.mempool, "the heavy tx should wait for the next block")
 
 
 class TestIncompatibleSchema(unittest.TestCase):
