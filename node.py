@@ -15,7 +15,6 @@ import threading
 import time
 
 import chain
-import db
 import identity
 import p2p
 
@@ -46,7 +45,7 @@ class NodeController:
 
         os.makedirs(data_dir, exist_ok=True)
         self._wallet = identity.Wallet.load(os.path.join(data_dir, "wallet.pem"))
-        self._p2p = None
+        self._p2p: p2p.P2PNode | None = None
 
     # -- lifecycle ---------------------------------------------------------
 

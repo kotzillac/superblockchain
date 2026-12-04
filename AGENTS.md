@@ -27,14 +27,20 @@ Dochacoin (Superblockchain) — блокчейн с PoW на кастомном 
 | `dHeavyHash.py` | PoW-хеш на numpy |
 | `test_*.py` | Модульные тесты (`python -m unittest`) |
 | `requirements.txt` | Python-зависимости |
+| `requirements-dev.txt` | Ruff и mypy (для CI и локальных проверок) |
+| `pyproject.toml` | Конфигурация Ruff и mypy |
+| `.github/workflows/ci.yml` | CI: тесты, линтер, тайпчекер на каждый PR |
 | `docs/superpowers/` | Спеки и планы |
 
 ## Команды
 
 ```bash
 pip install -r requirements.txt          # зависимости
+pip install -r requirements-dev.txt      # ruff + mypy
 python setup.py build_ext --inplace      # собрать dvm.*.pyd
 python -m unittest discover -s . -p "test_*.py" -v   # тесты
+ruff check .                             # линтер
+mypy                                     # тайпчекер
 python main.py                           # TUI
 python main.py --headless --port 8080    # нода без TUI
 python bootstrap.py --port 4001          # bootstrap + rendezvous
@@ -58,6 +64,7 @@ python bootstrap.py --port 4001          # bootstrap + rendezvous
 - Дедупликацию делает `chain.add_transaction`, а не validator libp2p: validator, вернувший `False`, останавливает пересылку сообщения.
 - Майнинг и любые блокирующие вызовы — только вне event loop (поток `trio` для P2P, поток майнера для PoW); PoW не стартует до синхронизации с сетью.
 - Тест на каждое изменение поведения; тесты запускаются `python -m unittest`.
+- Merge в `main` только зелёным CI: тесты, `ruff check` и `mypy` обязаны пройти (`.github/workflows/ci.yml`).
 
 ## Формат данных
 

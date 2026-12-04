@@ -3,11 +3,11 @@ import tempfile
 import unittest
 
 import trio
+from libp2p.discovery.rendezvous import RendezvousClient
+from libp2p.peer.peerinfo import PeerInfo
 from multiaddr import Multiaddr
 
 import bootstrap
-from libp2p.discovery.rendezvous import RendezvousClient
-from libp2p.peer.peerinfo import PeerInfo
 
 
 class TestBootstrap(unittest.TestCase):
