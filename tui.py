@@ -10,7 +10,6 @@ instead of taking the interface down.
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import threading
 import time
@@ -58,15 +57,27 @@ class LogStore:
 
     def __init__(self, capacity: int = LOG_CAPACITY):
         self._entries: deque[LogEntry] = deque(maxlen=capacity)
+        self._total = 0
         self._lock = threading.Lock()
 
     def add(self, level: str, message: str) -> None:
         with self._lock:
             self._entries.append(LogEntry(time.time(), level, message))
+            self._total += 1
 
     def entries(self) -> list[LogEntry]:
         with self._lock:
             return list(self._entries)
+
+    def snapshot(self) -> tuple[int, list[LogEntry]]:
+        """Return the number of records ever added and the buffered tail.
+
+        The count keeps growing after the deque saturates, so a consumer can
+        tell how many records it has not seen yet — ``len(entries)`` alone
+        stops changing once the buffer is full.
+        """
+        with self._lock:
+            return self._total, list(self._entries)
 
 
 class TuiLogHandler(logging.Handler):
@@ -141,7 +152,7 @@ class DochacoinApp(App):
         self.controller = controller
         self.log_store = LogStore()
         self._log_handler: TuiLogHandler | None = None
-        self._log_cursor = 0
+        self._log_rendered = 0     # records painted into the log page so far
 
     # -- layout ------------------------------------------------------------
 
@@ -184,7 +195,8 @@ class DochacoinApp(App):
                     for level in LOG_LEVELS:
                         yield Checkbox(level, id=f"level-{level.lower()}",
                                        value=level != "DEBUG")
-                yield RichLog(id="logs-view", highlight=False, markup=False, wrap=True)
+                yield RichLog(id="logs-view", highlight=False, markup=False,
+                              wrap=True, max_lines=LOG_CAPACITY)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -223,31 +235,36 @@ class DochacoinApp(App):
 
     def refresh_logs(self) -> None:
         """Copy new records into the log page; safe to call between events."""
-        entries = self.log_store.entries()
-        with contextlib.suppress(Exception):  # the page may not be mounted yet
-            if len(entries) < self._log_cursor:  # the buffer wrapped: redraw
-                self._render_logs(entries)
-                return
-            view = self.query_one("#logs-view", RichLog)
-            levels = self.selected_levels()
-            for entry in entries[self._log_cursor:]:
-                if entry.level in levels:
-                    view.write(format_log_entry(entry))
-            self._log_cursor = len(entries)
+        if not self.is_running:  # the page does not exist outside a mounted app
+            return
+        total, entries = self.log_store.snapshot()
+        pending = total - self._log_rendered
+        if pending <= 0:
+            return
+        if pending > len(entries):  # evicted before we painted them: redraw
+            self._render_logs(entries, total)
+            return
+        view = self.query_one("#logs-view", RichLog)
+        levels = self.selected_levels()
+        for entry in entries[-pending:]:
+            if entry.level in levels:
+                view.write(format_log_entry(entry))
+        self._log_rendered = total
 
-    def _render_logs(self, entries: list[LogEntry]) -> None:
+    def _render_logs(self, entries: list[LogEntry], total: int) -> None:
         view = self.query_one("#logs-view", RichLog)
         levels = self.selected_levels()
         view.clear()
         for entry in entries:
             if entry.level in levels:
                 view.write(format_log_entry(entry))
-        self._log_cursor = len(entries)
+        self._log_rendered = total
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
-        if event.checkbox.id and event.checkbox.id.startswith("level-"):
-            with contextlib.suppress(Exception):  # the page may not be mounted yet
-                self._render_logs(self.log_store.entries())
+        if event.checkbox.id and event.checkbox.id.startswith("level-") \
+                and self.is_running:
+            total, entries = self.log_store.snapshot()
+            self._render_logs(entries, total)
 
     def refresh_stats(self) -> None:
         try:

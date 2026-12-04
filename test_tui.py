@@ -212,6 +212,46 @@ class TestLogsPage(unittest.TestCase):
         self.assertLessEqual(view_region.right, screen_region.right)
         self.assertLessEqual(view_region.bottom, screen_region.bottom)
 
+    def test_new_lines_appear_after_the_buffer_wraps(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                await show_logs(app, pilot)
+                app.log_store = tui.LogStore(capacity=3)
+                for index in range(3):
+                    app.log_store.add("INFO", f"old {index}")
+                app.refresh_logs()
+                await pilot.pause()
+                app.log_store.add("INFO", "fresh after wrap")
+                app.refresh_logs()
+                await pilot.pause()
+                return log_text(app)
+
+        self.assertIn("fresh after wrap", run(go()))
+
+    def test_a_long_gap_redraws_the_buffered_tail(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                await show_logs(app, pilot)
+                app.log_store = tui.LogStore(capacity=5)
+                for index in range(5):
+                    app.log_store.add("INFO", f"old {index}")
+                app.refresh_logs()
+                await pilot.pause()
+                for index in range(10):
+                    app.log_store.add("INFO", f"new {index}")
+                app.refresh_logs()
+                await pilot.pause()
+                return log_text(app)
+
+        text = run(go())
+        self.assertIn("new 9", text)
+        self.assertNotIn("new 0", text)   # evicted from the buffer before the paint
+        self.assertNotIn("old 0", text)   # the view was redrawn, not appended to
+
     def test_handler_is_removed_when_the_app_closes(self):
         async def go():
             app = tui.DochacoinApp(FakeController())
