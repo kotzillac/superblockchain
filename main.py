@@ -45,6 +45,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def configure_data_dir(path: str | None) -> str:
+    """Resolve the data directory and apply it to storage and the environment.
+
+    ``db.DB_PATH`` is fixed at import time, so setting the environment variable
+    alone is not enough — every node in one process would share the default.
+    """
+    chosen = path or os.environ.get("DOCHACOIN_DB_PATH", ".")
+    chosen = os.path.abspath(chosen) if os.sep in chosen or chosen.startswith(".") else chosen
+    os.environ["DOCHACOIN_DB_PATH"] = chosen
+    db.DB_PATH = chosen
+    if chosen not in (".", ""):
+        os.makedirs(chosen, exist_ok=True)
+    return chosen
+
+
 def run_headless(controller: node.NodeController, mine: bool) -> None:
     if mine:
         controller.start_mining()
@@ -63,8 +78,7 @@ def run_headless(controller: node.NodeController, mine: bool) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    data_dir = args.data_dir or os.environ.get("DOCHACOIN_DB_PATH", ".")
-    os.environ["DOCHACOIN_DB_PATH"] = data_dir
+    data_dir = configure_data_dir(args.data_dir)
 
     controller = node.NodeController(data_dir, port=args.port,
                                      bootstrap_addrs=args.bootstrap,
