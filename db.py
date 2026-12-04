@@ -125,10 +125,38 @@ def get_tip_hash() -> bytes | None:
         return _open().get(b"meta:hash")
 
 
+def get_schema() -> int | None:
+    """Stored schema version, or None when the key is absent."""
+    with _lock:
+        raw = _open().get(b"meta:schema")
+    return int.from_bytes(raw, "big") if raw is not None else None
+
+
+def set_schema(version: int) -> None:
+    with _lock:
+        _open().put(b"meta:schema", int(version).to_bytes(8, "big"))
+
+
+def _nonce_key(address: bytes) -> bytes:
+    return b"nonce:" + bytes(address)
+
+
+def read_nonce(address: bytes) -> int:
+    with _lock:
+        raw = _open().get(_nonce_key(address))
+    return int.from_bytes(raw, "big") if raw is not None else 0
+
+
+def write_nonce(address: bytes, value: int) -> None:
+    with _lock:
+        _open().put(_nonce_key(address), int(value).to_bytes(8, "big"))
+
+
 def commit_block(height: int, data: bytes, tip_hash: bytes,
                  storage: dict[bytes | int, bytes | int] | None = None,
-                 code: dict[bytes, bytes] | None = None) -> None:
-    """Atomically store a block, the new tip, and optional storage/code writes."""
+                 code: dict[bytes, bytes] | None = None,
+                 nonces: dict[bytes, int] | None = None) -> None:
+    """Atomically store a block, the new tip, and optional side writes."""
     with _lock:
         batch = rocksdict.WriteBatch()
         batch.put(_block_key(height), bytes(data))
@@ -138,5 +166,6 @@ def commit_block(height: int, data: bytes, tip_hash: bytes,
             batch.put(_storage_key(key), _encode(value))
         for address, bytecode in (code or {}).items():
             batch.put(_code_key(address), bytes(bytecode))
+        for address, value in (nonces or {}).items():
+            batch.put(_nonce_key(address), int(value).to_bytes(8, "big"))
         _open().write(batch)
-    
