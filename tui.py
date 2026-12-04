@@ -10,15 +10,18 @@ instead of taking the interface down.
 
 from __future__ import annotations
 
-import contextlib
 import logging
-from typing import ClassVar
+import threading
+import time
+from collections import deque
+from typing import ClassVar, NamedTuple
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.widgets import (
     Button,
+    Checkbox,
     DataTable,
     Footer,
     Header,
@@ -34,6 +37,68 @@ from textual.widgets import (
 log = logging.getLogger("dochacoin.tui")
 
 SHORT_HASH = 16
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+LOG_CAPACITY = 2000
+
+
+class LogEntry(NamedTuple):
+    created: float
+    level: str
+    message: str
+
+
+class LogStore:
+    """Bounded log buffer shared by the node threads and the interface.
+
+    Log records arrive from the trio thread (P2P) and the miner thread, so the
+    buffer keeps its own lock.  The UI only ever polls
+    :meth:`entries` — it never touches a widget from a foreign thread.
+    """
+
+    def __init__(self, capacity: int = LOG_CAPACITY):
+        self._entries: deque[LogEntry] = deque(maxlen=capacity)
+        self._total = 0
+        self._lock = threading.Lock()
+
+    def add(self, level: str, message: str) -> None:
+        with self._lock:
+            self._entries.append(LogEntry(time.time(), level, message))
+            self._total += 1
+
+    def entries(self) -> list[LogEntry]:
+        with self._lock:
+            return list(self._entries)
+
+    def snapshot(self) -> tuple[int, list[LogEntry]]:
+        """Return the number of records ever added and the buffered tail.
+
+        The count keeps growing after the deque saturates, so a consumer can
+        tell how many records it has not seen yet — ``len(entries)`` alone
+        stops changing once the buffer is full.
+        """
+        with self._lock:
+            return self._total, list(self._entries)
+
+
+class TuiLogHandler(logging.Handler):
+    """Copies records from the standard logging tree into a :class:`LogStore`."""
+
+    def __init__(self, store: LogStore):
+        super().__init__(level=logging.DEBUG)
+        self.store = store
+        self.setFormatter(logging.Formatter("%(name)s: %(message)s"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self.store.add(record.levelname, self.format(record))
+        except Exception:  # logging must never take the node down
+            self.handleError(record)
+
+
+def format_log_entry(entry: LogEntry) -> str:
+    stamp = time.strftime("%H:%M:%S", time.localtime(entry.created))
+    return f"{stamp} {entry.level:<8} {entry.message}"
+
 
 
 def format_stats(stats: dict) -> dict[str, str]:
@@ -57,10 +122,16 @@ def format_stats(stats: dict) -> dict[str, str]:
 class DochacoinApp(App):
     CSS = """
     Screen { background: $surface; }
+    /* The default height of TabbedContent/TabPane is auto, which lets the
+       page grow past the footer and overlap the interface. */
+    TabbedContent { height: 1fr; }
+    TabPane { height: 1fr; }
     #status-line { background: $boost; color: $text; padding: 0 1; height: 3; }
     #overview-tables { height: 1fr; }
     .table { width: 1fr; height: 1fr; margin: 0 1; }
-    #log { height: 12; border: round $primary; }
+    #log-filters { height: 3; padding: 0 1; }
+    #log-filters Checkbox { width: auto; margin: 0 1 0 0; }
+    #logs-view { height: 1fr; border: round $primary; }
     .field-row { height: 3; }
     .field-row Label { width: 18; padding: 0 1; }
     .field-row Input { width: 1fr; }
@@ -72,13 +143,16 @@ class DochacoinApp(App):
         ("m", "toggle_mining", "Майнинг"),
         ("t", "show_wallet", "Кошелёк"),
         ("d", "show_contracts", "Контракты"),
+        ("l", "show_logs", "Логи"),
         ("q", "quit", "Выход"),
     ]
 
     def __init__(self, controller):
         super().__init__()
         self.controller = controller
-        self.log_lines: list[str] = []
+        self.log_store = LogStore()
+        self._log_handler: TuiLogHandler | None = None
+        self._log_rendered = 0     # records painted into the log page so far
 
     # -- layout ------------------------------------------------------------
 
@@ -86,12 +160,10 @@ class DochacoinApp(App):
         yield Header(show_clock=True)
         yield Static("загрузка…", id="status-line")
         with TabbedContent(initial="tab-overview"):
-            with TabPane("Обзор", id="tab-overview"):
-                with Horizontal(id="overview-tables"):
-                    yield DataTable(id="peers-table", classes="table")
-                    yield DataTable(id="blocks-table", classes="table")
-                    yield DataTable(id="mempool-table", classes="table")
-                yield RichLog(id="log", highlight=True, markup=False)
+            with TabPane("Обзор", id="tab-overview"), Horizontal(id="overview-tables"):
+                yield DataTable(id="peers-table", classes="table")
+                yield DataTable(id="blocks-table", classes="table")
+                yield DataTable(id="mempool-table", classes="table")
             with TabPane("Кошелёк", id="tab-wallet"):
                 yield Static("", id="wallet-address")
                 yield Static("", id="wallet-balance")
@@ -118,9 +190,18 @@ class DochacoinApp(App):
                     yield Input(placeholder="100000", id="call-gas")
                 with Horizontal(classes="field-row"):
                     yield Button("Вызвать", id="call", variant="primary")
+            with TabPane("Логи", id="tab-logs"):
+                with Horizontal(id="log-filters"):
+                    for level in LOG_LEVELS:
+                        yield Checkbox(level, id=f"level-{level.lower()}",
+                                       value=level != "DEBUG")
+                yield RichLog(id="logs-view", highlight=False, markup=False,
+                              wrap=True, max_lines=LOG_CAPACITY)
         yield Footer()
 
     def on_mount(self) -> None:
+        self._log_handler = TuiLogHandler(self.log_store)
+        logging.getLogger().addHandler(self._log_handler)
         for table_id, columns in (
             ("peers-table", ("Пир",)),
             ("blocks-table", ("Выс.", "Хеш", "TX", "Майнер")),
@@ -129,15 +210,61 @@ class DochacoinApp(App):
             table = self.query_one(f"#{table_id}", DataTable)
             table.add_columns(*columns)
         self.refresh_stats()
+        self.refresh_logs()
         self.set_interval(0.5, self.refresh_stats)
+        self.set_interval(0.25, self.refresh_logs)
+
+    def on_unmount(self) -> None:
+        if self._log_handler is not None:
+            logging.getLogger().removeHandler(self._log_handler)
+            self._log_handler = None
 
     # -- rendering ---------------------------------------------------------
 
     def log_error(self, exc: BaseException) -> None:
-        line = f"{type(exc).__name__}: {exc}"
-        self.log_lines.append(line)
-        with contextlib.suppress(Exception):  # the log panel may not exist yet
-            self.query_one("#log", RichLog).write(line)
+        self.log_store.add("ERROR", f"{type(exc).__name__}: {exc}")
+
+    # -- log page ----------------------------------------------------------
+
+    def selected_levels(self) -> set[str]:
+        levels = set()
+        for level in LOG_LEVELS:
+            if self.query_one(f"#level-{level.lower()}", Checkbox).value:
+                levels.add(level)
+        return levels
+
+    def refresh_logs(self) -> None:
+        """Copy new records into the log page; safe to call between events."""
+        if not self.is_running:  # the page does not exist outside a mounted app
+            return
+        total, entries = self.log_store.snapshot()
+        pending = total - self._log_rendered
+        if pending <= 0:
+            return
+        if pending > len(entries):  # evicted before we painted them: redraw
+            self._render_logs(entries, total)
+            return
+        view = self.query_one("#logs-view", RichLog)
+        levels = self.selected_levels()
+        for entry in entries[-pending:]:
+            if entry.level in levels:
+                view.write(format_log_entry(entry))
+        self._log_rendered = total
+
+    def _render_logs(self, entries: list[LogEntry], total: int) -> None:
+        view = self.query_one("#logs-view", RichLog)
+        levels = self.selected_levels()
+        view.clear()
+        for entry in entries:
+            if entry.level in levels:
+                view.write(format_log_entry(entry))
+        self._log_rendered = total
+
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        if event.checkbox.id and event.checkbox.id.startswith("level-") \
+                and self.is_running:
+            total, entries = self.log_store.snapshot()
+            self._render_logs(entries, total)
 
     def refresh_stats(self) -> None:
         try:
@@ -192,6 +319,9 @@ class DochacoinApp(App):
     def action_show_contracts(self) -> None:
         self.query_one(TabbedContent).active = "tab-contracts"
 
+    def action_show_logs(self) -> None:
+        self.query_one(TabbedContent).active = "tab-logs"
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id
         if button_id is None:
@@ -238,7 +368,6 @@ class DochacoinApp(App):
         self._log_line(f"вызов отправлен: {tx_hash}")
 
     def _log_line(self, line: str) -> None:
-        self.log_lines.append(line)
-        with contextlib.suppress(Exception):  # the log panel may not exist yet
-            self.query_one("#log", RichLog).write(line)
+        self.log_store.add("INFO", line)
+        self.refresh_logs()
         self.refresh_stats()

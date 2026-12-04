@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import asyncio
+import logging
 import unittest
 
-from textual.widgets import Static
+from textual.widgets import Checkbox, RichLog, Static, TabbedContent, TabPane
 
 import tui
 
@@ -44,6 +45,17 @@ class FakeController:
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def log_text(app) -> str:
+    view = app.query_one("#logs-view", RichLog)
+    return "\n".join(strip.text for strip in view.lines)
+
+
+async def show_logs(app, pilot) -> None:
+    """The log page is laid out only when its tab is shown."""
+    app.query_one(TabbedContent).active = "tab-logs"
+    await pilot.pause()
 
 
 class TestTui(unittest.TestCase):
@@ -89,7 +101,181 @@ class TestTui(unittest.TestCase):
             return app
 
         app = run(go())
-        self.assertTrue(any("sync stream broken" in line for line in app.log_lines))
+        errors = [e for e in app.log_store.entries() if e.level == "ERROR"]
+        self.assertTrue(any("sync stream broken" in e.message for e in errors))
+
+
+class TestLogsPage(unittest.TestCase):
+    def test_logs_live_on_their_own_tab(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                view = app.query_one("#logs-view", RichLog)
+                tab_ids = {ancestor.id for ancestor in view.ancestors}
+                overview_logs = list(app.query_one("#tab-overview", TabPane).query(RichLog))
+            return tab_ids, overview_logs
+
+        tab_ids, overview_logs = run(go())
+        self.assertIn("tab-logs", tab_ids)
+        self.assertEqual(overview_logs, [])
+
+    def test_one_checkbox_per_level(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                return {
+                    checkbox.id: checkbox.value
+                    for checkbox in app.query("#log-filters Checkbox")
+                }
+
+        values = run(go())
+        self.assertEqual(set(values), {f"level-{level.lower()}" for level in tui.LOG_LEVELS})
+        self.assertFalse(values["level-debug"])
+
+    def test_node_log_records_reach_the_page(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                await show_logs(app, pilot)
+                node_log = logging.getLogger("dochacoin.node")
+                old_level = node_log.level
+                node_log.setLevel(logging.INFO)
+                try:
+                    node_log.info("peer handshake complete")
+                finally:
+                    node_log.setLevel(old_level)
+                app.refresh_logs()
+                await pilot.pause()
+                return log_text(app)
+
+        self.assertIn("peer handshake complete", run(go()))
+
+    def test_level_checkboxes_filter_the_view(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                await show_logs(app, pilot)
+                app.log_store.add("DEBUG", "debug detail")
+                app.log_store.add("ERROR", "sync failed")
+                app.refresh_logs()
+                await pilot.pause()
+                hidden = log_text(app)
+
+                app.query_one("#level-debug", Checkbox).value = True
+                await pilot.pause()
+                shown = log_text(app)
+            return hidden, shown
+
+        hidden, shown = run(go())
+        self.assertIn("sync failed", hidden)
+        self.assertNotIn("debug detail", hidden)
+        self.assertIn("debug detail", shown)
+
+    def test_error_is_captured_with_its_level(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                app.log_error(RuntimeError("disk on fire"))
+                app.refresh_logs()
+                await pilot.pause()
+            return app.log_store.entries()
+
+        self.assertTrue(any(e.level == "ERROR" and "disk on fire" in e.message
+                            for e in run(go())))
+
+    def test_l_key_opens_the_logs_tab(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test() as pilot:
+                await pilot.press("l")
+                await pilot.pause()
+                return app.query_one(TabbedContent).active
+
+        self.assertEqual(run(go()), "tab-logs")
+
+    def test_log_view_does_not_overflow_the_screen(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await show_logs(app, pilot)
+                view = app.query_one("#logs-view", RichLog)
+                return view.region, app.screen.region
+
+        view_region, screen_region = run(go())
+        self.assertGreater(view_region.height, 5)
+        self.assertLessEqual(view_region.right, screen_region.right)
+        self.assertLessEqual(view_region.bottom, screen_region.bottom)
+
+    def test_new_lines_appear_after_the_buffer_wraps(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                await show_logs(app, pilot)
+                app.log_store = tui.LogStore(capacity=3)
+                for index in range(3):
+                    app.log_store.add("INFO", f"old {index}")
+                app.refresh_logs()
+                await pilot.pause()
+                app.log_store.add("INFO", "fresh after wrap")
+                app.refresh_logs()
+                await pilot.pause()
+                return log_text(app)
+
+        self.assertIn("fresh after wrap", run(go()))
+
+    def test_a_long_gap_redraws_the_buffered_tail(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                await show_logs(app, pilot)
+                app.log_store = tui.LogStore(capacity=5)
+                for index in range(5):
+                    app.log_store.add("INFO", f"old {index}")
+                app.refresh_logs()
+                await pilot.pause()
+                for index in range(10):
+                    app.log_store.add("INFO", f"new {index}")
+                app.refresh_logs()
+                await pilot.pause()
+                return log_text(app)
+
+        text = run(go())
+        self.assertIn("new 9", text)
+        self.assertNotIn("new 0", text)   # evicted from the buffer before the paint
+        self.assertNotIn("old 0", text)   # the view was redrawn, not appended to
+
+    def test_handler_is_removed_when_the_app_closes(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test() as pilot:
+                await pilot.pause()
+            root = logging.getLogger()
+            guard = logging.NullHandler()
+            root.addHandler(guard)
+            try:
+                logging.getLogger("dochacoin.after").error("after close")
+            finally:
+                root.removeHandler(guard)
+            return app.log_store.entries()
+
+        self.assertFalse(any("after close" in e.message for e in run(go())))
+
+
+class TestLogStore(unittest.TestCase):
+    def test_store_keeps_the_newest_entries(self):
+        store = tui.LogStore(capacity=3)
+        for index in range(5):
+            store.add("INFO", f"line {index}")
+        self.assertEqual([entry.message for entry in store.entries()],
+                         ["line 2", "line 3", "line 4"])
 
 
 if __name__ == "__main__":
