@@ -36,7 +36,9 @@ class NodeController:
         self.chain_error: Exception | None = None
         self._peer_id = ""
         self._peer_addrs: list[str] = []
-        self._synced = True          # no network yet, so the gate is open
+        self._synced = True          # offline until start(); closed by start(offline=False)
+        self._gate_started = time.monotonic()
+        self._sync_gate_probe = None
         self._started = False
         self._mining_thread: threading.Thread | None = None
         self._mining = threading.Event()
@@ -63,6 +65,10 @@ class NodeController:
         if not chain.blockchain:
             chain.create_genesis()
         if not offline:
+            # The gate MUST start closed: mining before the initial sync
+            # forks the chain permanently (there is no reorg support).
+            self._synced = False
+            self._gate_started = time.monotonic()
             self._p2p = p2p.start_network_thread(
                 self.port, chain.on_tx_received, chain.on_block_received,
                 data_dir=self.data_dir,
@@ -142,9 +148,8 @@ class NodeController:
     # -- mining ------------------------------------------------------------
 
     def mine_now(self) -> None:
-        blocked = chain.mine_once(miner=self._wallet.address)
-        if blocked is not None:
-            p2p.broadcast_block(blocked.to_dict())
+        # chain.mine_once already broadcasts an accepted block.
+        chain.mine_once(miner=self._wallet.address)
 
     def start_mining(self) -> None:
         if self._mining_thread is not None and self._mining_thread.is_alive():
@@ -178,8 +183,19 @@ class NodeController:
             time.sleep(chain.BLOCK_INTERVAL)
 
     def _gate_open(self) -> bool:
-        probe = getattr(self, "_sync_gate_probe", None) or p2p.get_sync_state
-        if probe().get("synced"):
+        probe = self._sync_gate_probe or p2p.get_sync_state
+        try:
+            state = probe()
+        except Exception:
+            state = {"synced": False, "peers": 0}
+        if state.get("synced"):
+            self._synced = True
+            return True
+        # A node that has no peers at all must not stay gated forever: an
+        # isolated single-node network is a legitimate deployment.
+        if not state.get("peers") and (
+                time.monotonic() - self._gate_started >= SYNC_GATE_TIMEOUT):
+            log.info("sync gate opened after %.0fs without peers", SYNC_GATE_TIMEOUT)
             self._synced = True
             return True
         return False

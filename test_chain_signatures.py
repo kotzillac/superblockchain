@@ -8,10 +8,28 @@ os.environ["DOCHACOIN_DB_PATH"] = tempfile.mkdtemp(prefix="dochacoin-sig-")
 import chain
 import db
 import identity
+import smartcontract
 
 
 def wallet():
     return identity.Wallet.load(os.path.join(tempfile.mkdtemp(), "w.pem"))
+
+
+def counter_code() -> bytes:
+    """Contract: storage[0] += 1; return storage[0]."""
+    return smartcontract.assemble(
+        smartcontract.addi(smartcontract.A0, smartcontract.ZERO, smartcontract.SYS_SLOAD),
+        smartcontract.addi(smartcontract.A1, smartcontract.ZERO, 0),
+        smartcontract.ecall(),
+        smartcontract.addi(smartcontract.A0, smartcontract.A0, 1),
+        smartcontract.addi(smartcontract.S0, smartcontract.A0, 0),
+        smartcontract.addi(smartcontract.A0, smartcontract.ZERO, smartcontract.SYS_SSTORE),
+        smartcontract.addi(smartcontract.A1, smartcontract.ZERO, 0),
+        smartcontract.addi(smartcontract.A2, smartcontract.S0, 0),
+        smartcontract.ecall(),
+        smartcontract.addi(smartcontract.A0, smartcontract.S0, 0),
+        smartcontract.halt(),
+    )
 
 
 class TestSignedTransaction(unittest.TestCase):
@@ -174,6 +192,68 @@ class TestMempoolPoisoning(unittest.TestCase):
     def tearDown(self):
         db.close()
 
+    def test_block_selection_respects_max_block_size(self):
+        # Many valid deploys can exceed MAX_BLOCK_SIZE; mining must trim,
+        # not build a block that fails its own size check forever.
+        code = b"\x00" * (120 * 1024)
+        for _ in range(40):
+            chain.add_transaction(chain.Transaction(
+                self.w.address, b"\x00" * 20, 0, kind=1, data=code,
+                nonce=chain.next_nonce(self.w.address),
+                pubkey=self.w.public_key).signed(self.w))
+        block = chain.mine_once(miner=self.w.address)
+        self.assertIsNotNone(block, "miner stalled on an oversized candidate block")
+        self.assertLessEqual(len(block.serialize()), chain.MAX_BLOCK_SIZE)
+        self.assertLess(len(block.transactions), 40)
+
+    def test_mempool_has_a_hard_cap(self):
+        saved = chain.MEMPOOL_MAX_TXS
+        try:
+            chain.MEMPOOL_MAX_TXS = 3
+            for _ in range(6):
+                chain.add_transaction(chain.Transaction(
+                    self.w.address, b"\x00" * 20, 0, kind=1, data=b"\x00" * 4,
+                    nonce=chain.next_nonce(self.w.address),
+                    pubkey=self.w.public_key).signed(self.w))
+        finally:
+            chain.MEMPOOL_MAX_TXS = saved
+        self.assertLessEqual(len(chain.mempool), 3)
+
+    def test_contract_call_with_zero_gas_is_rejected(self):
+        tx = chain.Transaction(self.w.address, b"\x05" * 20, 0, kind=2, gas=0,
+                               nonce=chain.next_nonce(self.w.address),
+                               pubkey=self.w.public_key).signed(self.w)
+        self.assertFalse(chain.add_transaction(tx))
+
+    def test_block_is_executed_once(self):
+        # Contract work must not be done twice per block (validate + apply).
+        calls = {"n": 0}
+        original = smartcontract.execute_contract
+
+        def counting(*args, **kwargs):
+            calls["n"] += 1
+            return original(*args, **kwargs)
+
+        code = counter_code()
+        smartcontract.execute_contract = counting
+        try:
+            chain.add_transaction(chain.Transaction(
+                self.w.address, b"\x00" * 20, 0, kind=1, data=code,
+                nonce=chain.next_nonce(self.w.address),
+                pubkey=self.w.public_key).signed(self.w))
+            chain.mine_once(miner=self.w.address)
+            address = smartcontract.contract_address(code)
+            chain.add_transaction(chain.Transaction(
+                self.w.address, address, 0, kind=2, gas=100_000,
+                nonce=chain.next_nonce(self.w.address),
+                pubkey=self.w.public_key).signed(self.w))
+            calls["n"] = 0
+            chain.mine_once(miner=self.w.address)
+        finally:
+            smartcontract.execute_contract = original
+        self.assertEqual(calls["n"], 1, "the contract ran twice for one block")
+
+
     def test_pending_spend_is_counted_at_admission(self):
         # Each transfer alone is affordable, the sum is not.
         for _ in range(chain.BLOCK_REWARD):
@@ -235,6 +315,67 @@ class TestMempoolPoisoning(unittest.TestCase):
         hashes = {t.hash() for t in mined.transactions}
         self.assertIn(small.hash(), hashes, "a small tx was blocked behind a heavy one")
         self.assertIn(heavy, chain.mempool, "the heavy tx should wait for the next block")
+
+
+class TestMiningDoesNotHoldTheLock(unittest.TestCase):
+    """Mining is slow; the UI thread must still be able to read state."""
+
+    def setUp(self):
+        db.close()
+        db.DB_PATH = tempfile.mkdtemp(prefix="dochacoin-lock-")
+        chain.blockchain.clear()
+        chain.mempool.clear()
+        chain.loadblockchain()
+        chain.create_genesis()
+
+    def tearDown(self):
+        db.close()
+
+    def test_lock_is_free_during_pow(self):
+        import threading
+        import time
+
+        original = chain.dHeavyHash
+
+        def slow(data):
+            time.sleep(0.01)         # make the nonce search take a while
+            return original(data)
+
+        chain.dHeavyHash = slow
+        try:
+            worker = threading.Thread(target=chain.mine_once, daemon=True)
+            worker.start()
+            time.sleep(0.05)
+            waits = []
+            for _ in range(6):
+                started = time.perf_counter()
+                with chain._lock:
+                    pass
+                waits.append(time.perf_counter() - started)
+                time.sleep(0.05)
+            worker.join(timeout=60)
+        finally:
+            chain.dHeavyHash = original
+        self.assertLess(max(waits), 0.5,
+                        f"chain lock held during PoW: worst wait {max(waits):.1f}s")
+
+
+class TestFirstBlockRules(unittest.TestCase):
+    def setUp(self):
+        db.close()
+        db.DB_PATH = tempfile.mkdtemp(prefix="dochacoin-first-")
+        chain.blockchain.clear()
+        chain.mempool.clear()
+
+    def tearDown(self):
+        db.close()
+
+    def test_nonzero_height_without_parent_is_rejected(self):
+        block = chain.Block(transactions=[], previous_hash=chain.ZERO_HASH,
+                            target=chain.INITIAL_TARGET, timestamp=chain.GENESIS_TIMESTAMP,
+                            height=5, miner=chain.GENESIS_MINER)
+        chain.mine_block(block)
+        self.assertFalse(chain.validate_block(block, None))
 
 
 class TestIncompatibleSchema(unittest.TestCase):

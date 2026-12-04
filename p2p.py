@@ -44,6 +44,10 @@ PEER_SWEEP_INTERVAL = 60.0
 SYNC_GATE_TIMEOUT = 30.0
 MAX_INBOUND_RPC = 16 * 1024 * 1024
 SYNC_LINE_LIMIT = 8 * 1024 * 1024   # one NDJSON block line
+SEEN_CACHE_MAX = 4096
+SYNC_IO_TIMEOUT = 20.0       # one stream exchange must not hang sync forever
+MAX_CATCH_UP_ROUNDS = 64     # batches per sweep; keeps a late node catching up
+SYNC_RETRY_INTERVAL = 5.0    # while behind, retry often instead of waiting a minute
 ZERO32 = b"\x00" * 32
 
 
@@ -72,6 +76,33 @@ def structural_validator(raw: bytes) -> bool:
     return decode_line(raw) is not None
 
 
+class NdJsonBuffer:
+    """Accumulates stream chunks and yields complete newline-delimited JSON lines.
+
+    A stream read can split or coalesce lines arbitrarily; the previous
+    implementation dropped a trailing partial line, silently losing requests.
+    """
+
+    def __init__(self, limit: int = SYNC_LINE_LIMIT):
+        self.limit = limit
+        self.overflowed = False
+        self._buffer = b""
+
+    def feed(self, chunk: bytes) -> None:
+        self._buffer += chunk
+        if len(self._buffer) > self.limit:
+            self._buffer = b""
+            self.overflowed = True
+
+    def pop_messages(self) -> list[dict]:
+        messages = []
+        while b"\n" in self._buffer:
+            line, self._buffer = self._buffer.split(b"\n", 1)
+            message = decode_line(line)
+            if message is not None:
+                messages.append(message)
+        return messages
+
 def clamp_blocks(count: int) -> int:
     return max(0, min(int(count), MAX_SYNC_BATCH))
 
@@ -85,11 +116,23 @@ def sync_plan(local_height: int, remote_height: int, batch: int) -> tuple[int, i
     return start, count
 
 
+def _hex(value) -> str:
+    """Canonical hex form of a genesis/tip value from either side of the wire."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).hex()
+    return str(value or "")
+
+
 def sync_plan_for_peer(remote_status: dict, local_status: dict) -> tuple[int, int] | None:
-    """Like :func:`sync_plan`, but refuses a peer on a different network."""
-    if remote_status.get("genesis") != local_status.get("genesis"):
+    """Like :func:`sync_plan`, but refuses a peer on a different network.
+
+    The wire carries hex strings while a local snapshot carries bytes, so
+    both sides are normalized before comparing.
+    """
+    if _hex(remote_status.get("genesis")) != _hex(local_status.get("genesis")):
         return None
-    return sync_plan(local_status.get("height", -1), remote_status.get("height", -1), 64)
+    return sync_plan(local_status.get("height", -1), remote_status.get("height", -1),
+                     MAX_SYNC_BATCH)
 
 
 def lan_ip() -> str:
@@ -151,7 +194,7 @@ class P2PNode:
         if self._error is not None:
             raise self._error
         with self._lock:
-            addrs = list(self._addrs)
+            addrs = [str(a) for a in self._addrs]
         if not addrs:
             raise RuntimeError("p2p node started without a listening address")
         return addrs[0]
@@ -175,7 +218,8 @@ class P2PNode:
 
     def status(self) -> dict:
         with self._lock:
-            return {"peer_id": self._peer_id, "addrs": list(self._addrs),
+            return {"peer_id": self._peer_id,
+                    "addrs": [str(a) for a in self._addrs],
                     "peers": sorted(self._peers)}
 
     def peers(self) -> list[str]:
@@ -202,7 +246,7 @@ class P2PNode:
         if request.get("type") == "status":
             info = self._local_status()
             return {"type": "status", "height": info["height"],
-                    "tip": info["tip"].hex(), "genesis": info["genesis"].hex()}
+                    "tip": _hex(info["tip"]), "genesis": _hex(info["genesis"])}
         if request.get("type") == "get_blocks":
             if self.on_sync_request is None:
                 return [{"type": "done"}]
@@ -223,8 +267,8 @@ class P2PNode:
         except Exception:
             return {"height": -1, "tip": ZERO32, "genesis": ZERO32}
         return {"height": int(info.get("height", -1)),
-                "tip": bytes(info.get("tip", ZERO32)),
-                "genesis": bytes(info.get("genesis", ZERO32))}
+                "tip": info.get("tip", ZERO32),
+                "genesis": info.get("genesis", ZERO32)}
 
     # -- trio main ---------------------------------------------------------
 
@@ -285,20 +329,24 @@ class P2PNode:
         while not self._stop.is_set():
             await trio.sleep(0.2)
 
-    def _already_seen(self, msg_id: bytes) -> bool:
-        """Dedup by message id so a republish loop is impossible.
+    def _already_seen(self, payload: bytes) -> bool:
+        """Dedup by a fixed-size digest so a republish loop is impossible.
 
-        libp2p only dedups messages for its own seen-cache; a republish with
-        new seqno looks brand new to both this node and every peer.
+        Keying on the raw payload would let a peer pin arbitrary amounts of
+        memory: the cache would grow for the whole retention window.  A
+        digest plus a hard cap keeps it bounded regardless of traffic.
         """
+        import hashlib
+
+        digest = hashlib.sha256(payload).digest()
         now = time.monotonic()
         with self._lock:
-            if msg_id in self._seen:
+            if digest in self._seen:
                 return True
-            self._seen[msg_id] = now
-            if len(self._seen) > 4096:
-                cutoff = now - 600
-                self._seen = {k: v for k, v in self._seen.items() if v > cutoff}
+            if len(self._seen) >= SEEN_CACHE_MAX:
+                oldest = min(self._seen, key=self._seen.get)
+                del self._seen[oldest]
+            self._seen[digest] = now
         return False
 
     async def _read_topic(self, ps, subscription, callback) -> None:
@@ -315,7 +363,10 @@ class P2PNode:
                 log.exception("topic callback failed")
                 continue
             if is_new and not _is_own_message(msg, self._peer_id):
-                await ps.publish(msg.topicIDs[0], msg.data)
+                try:
+                    await ps.publish(msg.topicIDs[0], msg.data)
+                except Exception:
+                    log.warning("republish to %s failed", msg.topicIDs[0], exc_info=True)
 
     async def _drain_outbound(self, ps) -> None:
         while not self._stop.is_set():
@@ -421,33 +472,54 @@ class P2PNode:
     async def _sync_loop(self, host) -> None:
         while not self._stop.is_set():
             try:
-                await self._sync_once(host)
+                await self._catch_up(host)
             except Exception:
-                log.debug("sync iteration failed", exc_info=True)
-            await trio.sleep(PEER_SWEEP_INTERVAL)
+                log.warning("sync iteration failed", exc_info=True)
+            interval = (PEER_SWEEP_INTERVAL if self._synced.is_set()
+                        else SYNC_RETRY_INTERVAL)
+            await trio.sleep(interval)
 
-    async def _sync_once(self, host) -> None:
+    async def _catch_up(self, host) -> None:
+        """Keep pulling batches until no peer is ahead (or a peer stalls)."""
+        for _round in range(MAX_CATCH_UP_ROUNDS):
+            progressed = await self._sync_once(host)
+            if not progressed:
+                return
+
+    async def _sync_once(self, host) -> bool:
+        """One pass over connected peers. Returns True when blocks were pulled."""
         local = self._local_status()
-        for peer in list(host.get_connected_peers()):
+        progressed = False
+        peers = list(host.get_connected_peers())
+        for peer in peers:
             try:
                 remote = await self._ask_status(host, peer)
-            except Exception:
+            except Exception as exc:
+                log.warning("status request to %s failed: %s", peer, exc)
                 continue
-            if remote.get("genesis") != local.get("genesis"):
+            if _hex(remote.get("genesis")) != _hex(local.get("genesis")):
                 log.warning("peer %s is on a different network (genesis mismatch)", peer)
                 continue
-            if not self._synced.is_set() and remote.get("height", -1) <= local["height"]:
-                self._synced.set()
+            if remote.get("height", -1) <= local["height"]:
+                self._synced.set()      # caught up with this peer
             plan = sync_plan_for_peer(remote, local)
             if plan is None:
                 continue
             await self._fetch_blocks(host, peer, *plan)
+            progressed = True
+            local = self._local_status()
+        if not peers and not self.bootstrap_addrs:
+            # No peer configured at all: an isolated single-node network.
+            self._synced.set()
+        return progressed
 
     async def _ask_status(self, host, peer) -> dict:
-        stream = await host.new_stream(peer, [SYNC_PROTOCOL])
+        with trio.fail_after(SYNC_IO_TIMEOUT):
+            stream = await host.new_stream(peer, [SYNC_PROTOCOL])
         try:
-            await stream.write(encode_line({"type": "status"}))
-            raw = await stream.read(65536)
+            with trio.fail_after(SYNC_IO_TIMEOUT):
+                await stream.write(encode_line({"type": "status"}))
+                raw = await stream.read(65536)
         finally:
             try:
                 await stream.close()

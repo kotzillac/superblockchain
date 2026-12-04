@@ -37,6 +37,7 @@ MAX_TX_SIZE = 128 * 1024
 MAX_BLOCK_SIZE = 4 * 1024 * 1024
 MAX_TX_GAS = 10_000_000        # per transaction; dvm treats gas as the only bound
 MAX_BLOCK_GAS = 50_000_000     # per block, sum over transactions
+MEMPOOL_MAX_TXS = 2000         # hard cap so a flood cannot grow memory without bound
 MAX_FUTURE_SKEW = 120          # seconds a block timestamp may lead local time
 TX_SIGNING_PREFIX = b"dochacoin:tx:v2:"
 INITIAL_TARGET = 1 << 248  # ~8 leading zero bits; retargeted every 10 blocks
@@ -98,6 +99,8 @@ class Transaction:
 
     def verify(self) -> bool:
         """True when pubkey matches sender and the signature is valid."""
+        if len(self.sender) != 20 or len(self.receiver) != 20:
+            return False
         if len(self.pubkey) != 32 or len(self.signature) != 64:
             return False
         if identity.address_from_pubkey(self.pubkey) != bytes(self.sender):
@@ -361,14 +364,41 @@ def balance_of(address: bytes) -> int:
     return db.readbc(balance_key(address))
 
 
+UINT64_MAX = (1 << 64) - 1
+UINT256_MAX = (1 << 256) - 1
+
+
+def tx_ranges_ok(tx: Transaction) -> bool:
+    """Every integer field fits its wire width, so ``serialize`` cannot raise."""
+    return (
+        0 <= tx.gas <= UINT64_MAX
+        and 0 <= tx.nonce <= UINT64_MAX
+        and -(1 << 255) <= tx.amount <= UINT256_MAX
+        and 0 <= tx.kind <= 0xFF
+    )
+
+
+def block_ranges_ok(block: Block) -> bool:
+    return (
+        0 <= block.timestamp <= UINT64_MAX
+        and 0 <= block.nonce <= UINT64_MAX
+        and 0 <= block.height <= UINT64_MAX
+        and 0 <= block.target <= UINT256_MAX
+    )
+
+
 def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
     """Consensus rules for one transaction inside a block."""
+    if not tx_ranges_ok(tx):
+        return False
     if len(tx.serialize()) > MAX_TX_SIZE:
         return False
     if tx.kind not in (0, 1, 2):
         return False
     if tx.gas < 0 or tx.gas > MAX_TX_GAS:
         return False
+    if tx.kind == 2 and tx.gas <= 0:
+        return False          # a contract call must declare its gas
     if tx.nonce != expected_nonce:
         return False
     if not tx.verify():
@@ -427,7 +457,7 @@ def _execute_block(block: Block) -> tuple[dict, dict, dict] | None:
             ]
             result = smartcontract.execute_contract(
                 bytecode, tx.receiver, tx.sender, args,
-                min(tx.gas or 100_000, MAX_TX_GAS), reader,
+                min(tx.gas, MAX_TX_GAS), reader,
             )
             if result.success:
                 storage.update(result.writes)
@@ -442,6 +472,12 @@ def _execute_block(block: Block) -> tuple[dict, dict, dict] | None:
 
 
 def _validate_header(block: Block, prev_block: Block | None) -> bool:
+    if not block_ranges_ok(block):
+        return False
+    if len(block.miner) != 20:
+        return False
+    if not all(tx_ranges_ok(tx) for tx in block.transactions):
+        return False
     if block.merkle_root != merkle_root([tx.serialize() for tx in block.transactions]):
         return False
     if int.from_bytes(block.hash(), "big") >= block.target:
@@ -452,7 +488,13 @@ def _validate_header(block: Block, prev_block: Block | None) -> bool:
         return False
     if block.height > 0 and block.timestamp > time.time() + MAX_FUTURE_SKEW:
         return False
-    if prev_block is not None:
+    if prev_block is None:
+        # Only a genesis block may stand without a parent.
+        if block.height != 0 or block.previous_hash != ZERO_HASH:
+            return False
+        if block.target != INITIAL_TARGET:
+            return False
+    else:
         if block.previous_hash != prev_block.hash():
             return False
         if block.height != prev_block.height + 1:
@@ -465,6 +507,7 @@ def _validate_header(block: Block, prev_block: Block | None) -> bool:
 
 
 def validate_block(block: Block, prev_block: Block | None) -> bool:
+    """Header + transaction rules. Executes the block once (discarded)."""
     if not _validate_header(block, prev_block):
         return False
     return _execute_block(block) is not None
@@ -516,9 +559,9 @@ def add_block(block: Block) -> bool:
         prev = blockchain[-1] if blockchain else None
         if prev is not None and block.height <= prev.height:
             return False
-        if not validate_block(block, prev):
+        if not _validate_header(block, prev):
             return False
-        result = _execute_block(block)
+        result = _execute_block(block)      # the only execution of this block
         if result is None:
             return False
         storage, code, nonces = result
@@ -571,9 +614,13 @@ def available_balance(address: bytes) -> int:
 
 def add_transaction(tx: Transaction) -> bool:
     with _lock:
+        if not tx_ranges_ok(tx):
+            return False
         if tx.kind not in (0, 1, 2):
             return False
         if tx.gas < 0 or tx.gas > MAX_TX_GAS:
+            return False
+        if tx.kind == 2 and tx.gas <= 0:
             return False
         if len(tx.serialize()) > MAX_TX_SIZE:
             return False
@@ -589,6 +636,8 @@ def add_transaction(tx: Transaction) -> bool:
         if tx.nonce != next_nonce(tx.sender):
             return False
         if any(t.hash() == tx.hash() for t in mempool):
+            return False
+        if len(mempool) >= MEMPOOL_MAX_TXS:
             return False
         mempool.append(tx)
         return True
@@ -607,6 +656,7 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
     balances: dict[bytes, int] = {}
     nonces: dict[bytes, int] = {}
     gas = 0
+    size = 32 + 32 + 8 + 8 + 32 + 8 + 20 + 4   # empty block header + tx count
 
     def bal(address: bytes) -> int:
         key = balance_key(address)
@@ -631,13 +681,17 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
                 continue
         if tx.nonce != expected:
             continue                   # nonce gap: wait for the gap filler
-        if len(tx.serialize()) > MAX_TX_SIZE:
+        tx_size = len(tx.serialize())
+        if tx_size > MAX_TX_SIZE:
             rejected.append(tx)        # can never fit any block
             continue
         if gas + tx.gas > MAX_BLOCK_GAS:
             continue                   # does not fit TOGETHER, but later ones may
+        if size + 4 + tx_size > MAX_BLOCK_SIZE:
+            continue                   # block is full; the rest waits
 
         gas += tx.gas
+        size += 4 + tx_size
         nonces[bytes(tx.sender)] = expected + 1
         if tx.kind == 0:
             sender_key = balance_key(tx.sender)
@@ -649,7 +703,13 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
 
 
 def mine_once(miner: bytes = GENESIS_MINER) -> Block | None:
-    """Mine one block from the mempool (used by --mine and tests)."""
+    """Mine one block from the mempool (used by --mine and tests).
+
+    The expensive proof-of-work runs OUTSIDE ``_lock``: holding it would
+    freeze every reader (the TUI refreshes state every 500 ms) for as long
+    as the nonce search lasts.  Only the snapshot build and the commit take
+    the lock, and the commit re-checks that the tip did not move meanwhile.
+    """
     with _lock:
         prev = blockchain[-1] if blockchain else None
         height = (prev.height + 1) if prev else 0
@@ -665,11 +725,18 @@ def mine_once(miner: bytes = GENESIS_MINER) -> Block | None:
             height=height,
             miner=bytes(miner).ljust(20, b"\x00")[:20],
         )
-        mine_block(block)
-        if add_block(block):
-            p2p.broadcast_block(block.to_dict())
-            return block
-        return None
+
+    mine_block(block)                      # slow; no lock held
+
+    with _lock:
+        prev_now = blockchain[-1] if blockchain else None
+        if prev_now is not prev:
+            log.debug("tip moved during mining; discarding the candidate block")
+            return None
+        if not add_block(block):
+            return None
+        p2p.broadcast_block(block.to_dict())
+        return block
 
 
 # ---------------------------------------------------------------------------
