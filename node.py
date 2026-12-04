@@ -44,6 +44,7 @@ class NodeController:
 
         os.makedirs(data_dir, exist_ok=True)
         self._wallet = identity.Wallet.load(os.path.join(data_dir, "wallet.pem"))
+        self._p2p = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -62,7 +63,7 @@ class NodeController:
         if not chain.blockchain:
             chain.create_genesis()
         if not offline:
-            p2p.start_network_thread(
+            self._p2p = p2p.start_network_thread(
                 self.port, chain.on_tx_received, chain.on_block_received,
                 data_dir=self.data_dir,
                 bootstrap_addrs=tuple(self.bootstrap_addrs),
@@ -70,6 +71,11 @@ class NodeController:
                 on_sync_request=chain.on_sync_request,
                 sync_info=chain.sync_info,
             )
+            try:
+                self._p2p.wait_ready(timeout=20)
+            except Exception as exc:
+                self.chain_error = exc
+                log.warning("p2p did not become ready: %s", exc)
         self._started = True
 
     def stop(self) -> None:

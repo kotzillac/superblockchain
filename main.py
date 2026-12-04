@@ -2,71 +2,85 @@
 
 """Dochacoin node entry point.
 
-Run:
-    python main.py [--port 8080] [--mine] [--data-dir PATH]
+    python main.py                      # Textual dashboard
+    python main.py --headless --mine    # server / CI, no UI
+    python main.py --bootstrap /ip4/<lan>/tcp/4001/p2p/<id>
 
-Without ``--mine`` the node only syncs/validates blocks received over
-p2p.  With ``--mine`` it also mines blocks from the mempool.
+The chain core lives in ``chain.py``; this module only parses arguments and
+wires a :class:`node.NodeController` to either the TUI or the headless loop.
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import logging
+import os
+import signal
 import sys
+import threading
 
 import db
+import node
 import p2p
-from chain import (Block, Transaction, add_block, add_transaction,
-                   create_genesis, loadblockchain, mine_once, on_block_received,
-                   on_tx_received, validate_block)
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("dochacoin")
 
-async def _miner_loop() -> None:
-    while True:
-        await asyncio.sleep(BLOCK_INTERVAL)
-        try:
-            mine_once()
-        except Exception:
-            log.exception("Mining failed")
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Dochacoin node")
+    parser.add_argument("--port", type=int, default=8080,
+                        help="libp2p listen port (0 = choose a free one)")
+    parser.add_argument("--mine", action="store_true",
+                        help="mine blocks from the mempool")
+    parser.add_argument("--headless", action="store_true",
+                        help="run without the Textual interface")
+    parser.add_argument("--data-dir", default=None,
+                        help="RocksDB / wallet directory (overrides DOCHACOIN_DB_PATH)")
+    parser.add_argument("--bootstrap", action="append", default=[],
+                        help="bootstrap/rendezvous multiaddr (repeatable)")
+    parser.add_argument("--no-mdns", action="store_true",
+                        help="disable mDNS LAN discovery")
+    return parser.parse_args(argv)
 
 
-async def _run(port: int, mine: bool) -> None:
-    tasks = [asyncio.create_task(p2p.start_network(port, on_tx_received, on_block_received))]
+def run_headless(controller: node.NodeController, mine: bool) -> None:
     if mine:
-        tasks.append(asyncio.create_task(_miner_loop()))
+        controller.start_mining()
+    stop = threading.Event()
+
+    def _stop(*_args):
+        stop.set()
+
     try:
-        await asyncio.gather(*tasks)
-    except asyncio.CancelledError:
-        pass
-    finally:
-        await p2p.shutdown()
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+    except ValueError:
+        pass          # not the main thread (e.g. tests)
+    stop.wait()
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Dochacoin node")
-    parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--mine", action="store_true", help="mine blocks from the mempool")
-    parser.add_argument("--data-dir", default=None, help="RocksDB path (overrides DOCHACOIN_DB_PATH)")
-    args = parser.parse_args(argv)
+    args = parse_args(argv)
+    data_dir = args.data_dir or os.environ.get("DOCHACOIN_DB_PATH", ".")
+    os.environ["DOCHACOIN_DB_PATH"] = data_dir
 
-    if args.data_dir:
-        import os
-        os.environ["DOCHACOIN_DB_PATH"] = args.data_dir
-        db.DB_PATH = args.data_dir
-
-    loadblockchain()
-    if not blockchain:
-        create_genesis()
-
+    controller = node.NodeController(data_dir, port=args.port,
+                                     bootstrap_addrs=args.bootstrap,
+                                     enable_mdns=not args.no_mdns)
     try:
-        asyncio.run(_run(args.port, args.mine))
+        controller.start()
+        if args.headless:
+            log.info("node running headless (peer %s)", p2p.get_status().get("peer_id"))
+            run_headless(controller, args.mine)
+        else:
+            import tui
+            tui.DochacoinApp(controller).run()
     except KeyboardInterrupt:
         pass
     finally:
+        controller.stop()
         db.close()
     return 0
 
