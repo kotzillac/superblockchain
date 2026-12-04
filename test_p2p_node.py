@@ -74,6 +74,23 @@ class TestPureHelpers(unittest.TestCase):
         self.assertTrue(p2p.is_caught_up(same, local))
         self.assertFalse(p2p.is_caught_up(forked, local))
 
+    def test_gate_opens_only_when_no_peer_is_ahead(self):
+        local = {"height": 5, "tip": "aa" * 32, "genesis": "00" * 32}
+        echo = {"height": 5, "tip": "aa" * 32, "genesis": "00" * 32}
+        ahead = {"height": 9, "tip": "bb" * 32, "genesis": "00" * 32}
+        # one peer echoes us, another is ahead -> still not caught up
+        self.assertFalse(p2p.gate_decision([echo, ahead], local))
+        # everyone agrees on our tip -> caught up
+        self.assertTrue(p2p.gate_decision([echo], local))
+        # nobody answered -> cannot claim caught up
+        self.assertFalse(p2p.gate_decision([], local))
+
+    def test_malformed_status_cannot_abort_the_sweep(self):
+        self.assertEqual(p2p.safe_height({"height": "nan"}), -1)
+        self.assertEqual(p2p.safe_height({"height": None}), -1)
+        self.assertEqual(p2p.safe_height({}), -1)
+        self.assertEqual(p2p.safe_height({"height": 7}), 7)
+
     def test_seen_cache_is_bounded_by_digest(self):
         node = p2p.P2PNode()
         for i in range(5000):

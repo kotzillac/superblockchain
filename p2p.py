@@ -123,6 +123,32 @@ def _hex(value) -> str:
     return str(value or "")
 
 
+def safe_height(status: dict) -> int:
+    """Peer-supplied height as an int, or -1 when absent/malformed."""
+    value = status.get("height")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return -1
+    return value
+
+
+def gate_decision(peer_statuses: list[dict], local_status: dict) -> bool:
+    """May the node start mining?
+
+    A single peer echoing our own tip is not proof: an attacker could
+    reflect it while the real network is ahead.  The gate opens only when
+    at least one peer agrees on our tip AND no peer reports a greater
+    height.  With no peer answers there is nothing to converge with, so
+    the decision stays closed here; the peerless case is handled by a
+    timeout in ``node.py``.
+    """
+    if not peer_statuses:
+        return False
+    if any(safe_height(status) > safe_height(local_status)
+           for status in peer_statuses):
+        return False
+    return any(is_caught_up(status, local_status) for status in peer_statuses)
+
+
 def is_caught_up(remote_status: dict, local_status: dict) -> bool:
     """True only when the peer reports the exact tip we already validated.
 
@@ -131,7 +157,7 @@ def is_caught_up(remote_status: dict, local_status: dict) -> bool:
     """
     if _hex(remote_status.get("genesis")) != _hex(local_status.get("genesis")):
         return False
-    if int(remote_status.get("height", -1)) != int(local_status.get("height", -1)):
+    if safe_height(remote_status) != safe_height(local_status):
         return False
     return _hex(remote_status.get("tip")) == _hex(local_status.get("tip"))
 
@@ -144,7 +170,7 @@ def sync_plan_for_peer(remote_status: dict, local_status: dict) -> tuple[int, in
     """
     if _hex(remote_status.get("genesis")) != _hex(local_status.get("genesis")):
         return None
-    return sync_plan(local_status.get("height", -1), remote_status.get("height", -1),
+    return sync_plan(safe_height(local_status), safe_height(remote_status),
                      MAX_SYNC_BATCH)
 
 
@@ -505,6 +531,7 @@ class P2PNode:
         """One pass over connected peers. Returns True when blocks were pulled."""
         local = self._local_status()
         progressed = False
+        statuses: list[dict] = []
         peers = list(host.get_connected_peers())
         for peer in peers:
             try:
@@ -512,17 +539,24 @@ class P2PNode:
             except Exception as exc:
                 log.warning("status request to %s failed: %s", peer, exc)
                 continue
+            if not isinstance(remote, dict):
+                log.warning("peer %s sent a malformed status reply", peer)
+                continue
             if _hex(remote.get("genesis")) != _hex(local.get("genesis")):
                 log.warning("peer %s is on a different network (genesis mismatch)", peer)
                 continue
-            if is_caught_up(remote, local):
-                self._synced.set()      # same validated tip, not just a claim
-            plan = sync_plan_for_peer(remote, local)
-            if plan is None:
-                continue
-            await self._fetch_blocks(host, peer, *plan)
-            progressed = True
-            local = self._local_status()
+            statuses.append(remote)
+            try:
+                plan = sync_plan_for_peer(remote, local)
+                if plan is not None:
+                    await self._fetch_blocks(host, peer, *plan)
+                    progressed = True
+                    local = self._local_status()
+            except Exception as exc:
+                # One misbehaving peer must not abort the whole sweep.
+                log.warning("sync with %s failed: %s", peer, exc)
+        if gate_decision(statuses, local):
+            self._synced.set()
         if not peers and not self.bootstrap_addrs:
             # No peer configured at all: an isolated single-node network.
             self._synced.set()
