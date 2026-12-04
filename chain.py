@@ -376,6 +376,8 @@ def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
     if tx.kind == 0:
         if tx.amount <= 0:
             return False
+        if bytes(tx.sender) == bytes(tx.receiver):
+            return False
         if balance < tx.amount:
             return False
     return True
@@ -557,6 +559,16 @@ def next_nonce(address: bytes) -> int:
         return db.read_nonce(address) + queued
 
 
+def pending_spend(address: bytes) -> int:
+    """Sum of transfers from ``address`` already waiting in the mempool."""
+    return sum(t.amount for t in mempool
+               if bytes(t.sender) == bytes(address) and t.kind == 0)
+
+
+def available_balance(address: bytes) -> int:
+    return balance_of(address) - pending_spend(address)
+
+
 def add_transaction(tx: Transaction) -> bool:
     with _lock:
         if tx.kind not in (0, 1, 2):
@@ -568,7 +580,9 @@ def add_transaction(tx: Transaction) -> bool:
         if tx.kind == 0:
             if tx.amount <= 0:
                 return False
-            if balance_of(tx.sender) < tx.amount:
+            if bytes(tx.sender) == bytes(tx.receiver):
+                return False
+            if available_balance(tx.sender) < tx.amount:
                 return False
         if not tx.verify():
             return False
@@ -580,12 +594,60 @@ def add_transaction(tx: Transaction) -> bool:
         return True
 
 
+def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
+    """Pick affordable transactions for the next block.
+
+    Returns ``(selected, rejected)``.  Rejected transactions cannot ever be
+    included (bad nonce ordering after a gap, unaffordable transfer), so the
+    caller drops them from the mempool instead of retrying forever.
+    """
+    selected: list[Transaction] = []
+    rejected: list[Transaction] = []
+    balances: dict[bytes, int] = {}
+    nonces: dict[bytes, int] = {}
+    gas = 0
+
+    def bal(address: bytes) -> int:
+        key = balance_key(address)
+        return balances.get(key, db.readbc(key))
+
+    for tx in mempool:
+        if len(selected) >= limit:
+            break
+        expected = nonces.get(bytes(tx.sender), db.read_nonce(tx.sender))
+        if tx.nonce != expected or not tx.verify():
+            rejected.append(tx)
+            continue
+        if tx.kind == 0:
+            if tx.amount <= 0 or bytes(tx.sender) == bytes(tx.receiver):
+                rejected.append(tx)
+                continue
+            if bal(tx.sender) < tx.amount:
+                rejected.append(tx)
+                continue
+        if gas + tx.gas > MAX_BLOCK_GAS or len(tx.serialize()) > MAX_TX_SIZE:
+            rejected.append(tx)
+            continue
+        gas += tx.gas
+        nonces[bytes(tx.sender)] = expected + 1
+        if tx.kind == 0:
+            sender_key = balance_key(tx.sender)
+            receiver_key = balance_key(tx.receiver)
+            balances[sender_key] = bal(tx.sender) - tx.amount
+            balances[receiver_key] = bal(tx.receiver) + tx.amount
+        selected.append(tx)
+    return selected, rejected
+
+
 def mine_once(miner: bytes = GENESIS_MINER) -> Block | None:
     """Mine one block from the mempool (used by --mine and tests)."""
     with _lock:
         prev = blockchain[-1] if blockchain else None
         height = (prev.height + 1) if prev else 0
-        txs = list(mempool[:MAX_TXS_PER_BLOCK])
+        txs, rejected = _select_mempool_txs()
+        for tx in rejected:
+            if tx in mempool:
+                mempool.remove(tx)
         block = Block(
             transactions=txs,
             previous_hash=prev.hash() if prev else ZERO_HASH,

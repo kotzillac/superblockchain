@@ -143,6 +143,60 @@ class TestBlockValidation(unittest.TestCase):
                                pubkey=self.w.public_key).signed(self.w)
         self.assertFalse(chain.validate_block(self._block([tx]), chain.blockchain[-1]))
 
+    def test_self_transfer_block_rejected(self):
+        # sender == receiver must not inflate the balance
+        tx = chain.Transaction(self.w.address, self.w.address, 1,
+                               pubkey=self.w.public_key).signed(self.w)
+        self.assertFalse(chain.validate_block(self._block([tx]), chain.blockchain[-1]))
+
+    def test_self_transfer_cannot_create_money(self):
+        self.assertTrue(chain.add_block(self._block([])))          # reward -> self.w
+        before = db.readbc(chain.balance_key(self.w.address))
+        tx = chain.Transaction(self.w.address, self.w.address, 1,
+                               pubkey=self.w.public_key).signed(self.w)
+        if chain.add_block(self._block([tx])):                      # must be rejected
+            after = db.readbc(chain.balance_key(self.w.address))
+            self.assertLessEqual(after, before)
+
+
+class TestMempoolPoisoning(unittest.TestCase):
+    def setUp(self):
+        db.close()
+        db.DB_PATH = tempfile.mkdtemp(prefix="dochacoin-mempool-")
+        chain.blockchain.clear()
+        chain.mempool.clear()
+        chain.loadblockchain()
+        chain.create_genesis()
+        self.w = wallet()
+        chain.mine_once(miner=self.w.address)   # balance = BLOCK_REWARD
+        self.receiver = b"\x03" * 20
+
+    def tearDown(self):
+        db.close()
+
+    def test_pending_spend_is_counted_at_admission(self):
+        # Each transfer alone is affordable, the sum is not.
+        for _ in range(chain.BLOCK_REWARD):
+            chain.add_transaction(chain.Transaction(
+                self.w.address, self.receiver, 1,
+                nonce=chain.next_nonce(self.w.address),
+                pubkey=self.w.public_key).signed(self.w))
+        too_much = chain.Transaction(self.w.address, self.receiver, 1,
+                                     nonce=chain.next_nonce(self.w.address),
+                                     pubkey=self.w.public_key).signed(self.w)
+        self.assertFalse(chain.add_transaction(too_much))
+
+    def test_mining_skips_unaffordable_txs_instead_of_stalling(self):
+        # Queue transfers the committed balance cannot cover (3x the reward+reward).
+        for _ in range(3 * chain.BLOCK_REWARD):
+            chain.add_transaction(chain.Transaction(
+                self.w.address, self.receiver, 1,
+                nonce=chain.next_nonce(self.w.address),
+                pubkey=self.w.public_key).signed(self.w))
+        block = chain.mine_once(miner=self.w.address)
+        self.assertIsNotNone(block, "mining must never stall on a bad mempool")
+        self.assertEqual(db.get_height(), block.height)
+
 
 class TestIncompatibleSchema(unittest.TestCase):
     def setUp(self):

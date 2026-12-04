@@ -752,7 +752,7 @@ class TestPureHelpers(unittest.TestCase):
 
     def test_sync_plan(self):
         # local=5, remote=9 -> blocks 5..8 requested in one batch
-        self.assertEqual(p2p.sync_plan(5, 9, 64), (5, 4))
+        self.assertEqual(p2p.sync_plan(5, 9, 64), (6, 4))  # next block after tip 5
         self.assertEqual(p2p.sync_plan(9, 9, 64), None)
 ```
 
@@ -818,7 +818,7 @@ Expected: FAIL — `ModuleNotFoundError`/`AttributeError`.
         # тот же genesis, пир выше -> берём блоки 5..8 пачкой
         mine = {"height": 9, "tip": "aa" * 32, "genesis": "00" * 32}
         ours = {"height": 5, "tip": "bb" * 32, "genesis": "00" * 32}
-        self.assertEqual(p2p.sync_plan_for_peer(mine, ours), (5, 4))
+        self.assertEqual(p2p.sync_plan_for_peer(mine, ours), (6, 4))
         # та же высота -> догонять нечего
         self.assertIsNone(p2p.sync_plan_for_peer(ours, ours))
         # чужой genesis -> не синхронизируемся (Review Focus #6)
