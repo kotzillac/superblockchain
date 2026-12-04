@@ -1,5 +1,7 @@
 # Dochacoin aka. Superblockhain (aka. Ethereum Killer) <p><img src="logo.webp" alt="Логотип Dochacoin" width="150"></p>
 
+[![CI](https://github.com/kotzillac/superblockchain/actions/workflows/ci.yml/badge.svg)](https://github.com/kotzillac/superblockchain/actions/workflows/ci.yml)
+
 Этот блокчейн лучше чем эфир и биткойн ведь он имеет более низкие комиссии, и скорее всего более высокую скорость.
 В этом блокчейне используется алгоритм PoW (Proof of Work) на кастомном алгоритме dHeavyHash.
 Также он имеет смарт-контракты. а ещё он использует кастомную VM. DVM (Dochacoin Virtual Machine). Она обеспечивает более высокую скорость за счет того что она регистрово-стековая а не стековая как EVM.

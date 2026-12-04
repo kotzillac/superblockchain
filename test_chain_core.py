@@ -121,7 +121,9 @@ class TestContracts(unittest.TestCase):
         self.assertEqual(r.result, 777)
 
     def test_out_of_gas(self):
-        r = sc.execute_contract(counter_code(), b"\x11" * 20, b"\x22" * 20, gas=1, reader=lambda k: 0)
+        r = sc.execute_contract(
+            counter_code(), b"\x11" * 20, b"\x22" * 20, gas=1, reader=lambda k: 0
+        )
         self.assertFalse(r.success)
 
 

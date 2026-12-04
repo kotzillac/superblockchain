@@ -10,12 +10,26 @@ instead of taking the interface down.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+from typing import ClassVar
 
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical
-from textual.widgets import (Button, DataTable, Footer, Header, Input, Label,
-                             RichLog, Static, TabbedContent, TabPane, TextArea)
+from textual.binding import Binding
+from textual.containers import Horizontal
+from textual.widgets import (
+    Button,
+    DataTable,
+    Footer,
+    Header,
+    Input,
+    Label,
+    RichLog,
+    Static,
+    TabbedContent,
+    TabPane,
+    TextArea,
+)
 
 log = logging.getLogger("dochacoin.tui")
 
@@ -54,7 +68,7 @@ class DochacoinApp(App):
     #wallet-address, #wallet-balance { padding: 0 1; }
     """
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
         ("m", "toggle_mining", "Майнинг"),
         ("t", "show_wallet", "Кошелёк"),
         ("d", "show_contracts", "Контракты"),
@@ -122,10 +136,8 @@ class DochacoinApp(App):
     def log_error(self, exc: BaseException) -> None:
         line = f"{type(exc).__name__}: {exc}"
         self.log_lines.append(line)
-        try:
+        with contextlib.suppress(Exception):  # the log panel may not exist yet
             self.query_one("#log", RichLog).write(line)
-        except Exception:
-            pass
 
     def refresh_stats(self) -> None:
         try:
@@ -181,11 +193,14 @@ class DochacoinApp(App):
         self.query_one(TabbedContent).active = "tab-contracts"
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id
+        if button_id is None:
+            return
         handler = {
             "send-tx": self._send_transfer,
             "deploy": self._deploy,
             "call": self._call,
-        }.get(event.button.id)
+        }.get(button_id)
         if handler is not None:
             handler()
 
@@ -224,8 +239,6 @@ class DochacoinApp(App):
 
     def _log_line(self, line: str) -> None:
         self.log_lines.append(line)
-        try:
+        with contextlib.suppress(Exception):  # the log panel may not exist yet
             self.query_one("#log", RichLog).write(line)
-        except Exception:
-            pass
         self.refresh_stats()

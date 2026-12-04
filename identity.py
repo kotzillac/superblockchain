@@ -14,8 +14,8 @@ Address derivation::
 
 from __future__ import annotations
 
+import contextlib
 import os
-import stat
 from dataclasses import dataclass
 
 import blake3
@@ -53,20 +53,19 @@ def _restrict_windows_acl(path: str) -> None:
     ``icacls`` is present on every supported Windows version; a failure here
     must not make wallet creation fail, so it is swallowed.
     """
-    try:
+    with contextlib.suppress(Exception):  # the ACL is best-effort by design
         import subprocess
 
         user = os.environ.get("USERNAME")
         if not user:
             return
-        subprocess.run(
-            ["icacls", path, "/inheritance:r", "/grant:r", f"{user}:F"],
+        # Fixed executable and argument list: no shell, no untrusted input.
+        subprocess.run(  # noqa: S603
+            ["icacls", path, "/inheritance:r", "/grant:r", f"{user}:F"],  # noqa: S607
             check=False,
             capture_output=True,
             timeout=10,
         )
-    except Exception:
-        pass
 
 
 @dataclass
@@ -76,7 +75,7 @@ class Wallet:
     _private_key: Ed25519PrivateKey
 
     @classmethod
-    def generate(cls) -> "Wallet":
+    def generate(cls) -> Wallet:
         private = Ed25519PrivateKey.generate()
         public = private.public_key().public_bytes(
             encoding=serialization.Encoding.Raw,
@@ -104,24 +103,28 @@ class Wallet:
         try:
             if hasattr(os, "fchmod"):
                 os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fd = None
+            handle = os.fdopen(fd, "wb")
+            fd = -1
+            with handle as fh:
                 fh.write(pem)
         finally:
-            if fd is not None:
+            if fd >= 0:
                 os.close(fd)
         if os.name == "nt":
             _restrict_windows_acl(path)
 
     @classmethod
-    def load(cls, path: str) -> "Wallet":
+    def load(cls, path: str) -> Wallet:
         """Load the wallet at ``path``; create and persist one if absent."""
         if not os.path.exists(path):
             wallet = cls.generate()
             wallet.save(path)
             return wallet
         with open(path, "rb") as fh:
-            private = serialization.load_pem_private_key(fh.read(), password=None)
+            loaded = serialization.load_pem_private_key(fh.read(), password=None)
+        if not isinstance(loaded, Ed25519PrivateKey):
+            raise ValueError(f"{path}: not an ed25519 private key")
+        private = loaded
         public = private.public_key().public_bytes(
             encoding=serialization.Encoding.Raw,
             format=serialization.PublicFormat.Raw,

@@ -18,6 +18,7 @@ broadcast).  Whatever the node knows about its own chain comes from the
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import queue
@@ -220,7 +221,7 @@ class P2PNode:
 
     # -- lifecycle ---------------------------------------------------------
 
-    def start(self) -> "P2PNode":
+    def start(self) -> P2PNode:
         self._thread = threading.Thread(target=self._thread_main, daemon=True,
                                         name="dochacoin-p2p")
         self._thread.start()
@@ -333,7 +334,12 @@ class P2PNode:
                 with self._lock:
                     self._peer_id = str(host.get_id())
                     self._addrs = self._announce(host.get_addrs())
-                host.set_stream_handler(SYNC_PROTOCOL, self._make_sync_handler(host))
+                # libp2p annotates the protocol argument as TProtocol, but the
+                # runtime accepts (and this API documents) a plain protocol id.
+                host.set_stream_handler(
+                    SYNC_PROTOCOL,  # type: ignore[arg-type]
+                    self._make_sync_handler(host),
+                )
                 await self._serve(host)
         finally:
             await host.close()
@@ -342,8 +348,8 @@ class P2PNode:
         from libp2p.pubsub import gossipsub, pubsub
         from libp2p.tools.anyio_service import background_trio_service
 
-        router = gossipsub.GossipSub(protocols=[GOSSIP_PROTOCOL], degree=6,
-                                     degree_low=4, degree_high=12,
+        router = gossipsub.GossipSub(protocols=[GOSSIP_PROTOCOL],  # type: ignore[list-item]
+                                     degree=6, degree_low=4, degree_high=12,
                                      heartbeat_interval=2)
         ps = pubsub.Pubsub(host=host, router=router,
                            max_inbound_rpc_size=MAX_INBOUND_RPC)
@@ -367,7 +373,8 @@ class P2PNode:
                 await self._wait_stop()
 
     async def _wait_stop(self) -> None:
-        while not self._stop.is_set():
+        # Polling a threading.Event is deliberate: stop() runs on another thread.
+        while not self._stop.is_set():  # noqa: ASYNC110
             await trio.sleep(0.2)
 
     def _already_seen(self, payload: bytes) -> bool:
@@ -385,7 +392,7 @@ class P2PNode:
             if digest in self._seen:
                 return True
             if len(self._seen) >= SEEN_CACHE_MAX:
-                oldest = min(self._seen, key=self._seen.get)
+                oldest = min(self._seen, key=lambda key: self._seen[key])
                 del self._seen[oldest]
             self._seen[digest] = now
         return False
@@ -503,10 +510,8 @@ class P2PNode:
             except Exception:
                 log.debug("sync handler stream error", exc_info=True)
             finally:
-                try:
+                with contextlib.suppress(Exception):
                     await stream.close()
-                except Exception:
-                    pass
 
         return handler
 
@@ -570,10 +575,8 @@ class P2PNode:
                 await stream.write(encode_line({"type": "status"}))
                 raw = await stream.read(65536)
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 await stream.close()
-            except Exception:
-                pass
         for line in raw.split(b"\n"):
             msg = decode_line(line)
             if msg and msg.get("type") == "status":
@@ -601,10 +604,8 @@ class P2PNode:
                     elif msg.get("type") == "done":
                         return
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 await stream.close()
-            except Exception:
-                pass
 
 
 def _is_own_message(msg, peer_id: str) -> bool:
@@ -616,8 +617,8 @@ def _is_own_message(msg, peer_id: str) -> bool:
 
 
 def _peer_info(addr: str):
-    from libp2p.peer.peerinfo import PeerInfo
     from libp2p.peer.id import ID
+    from libp2p.peer.peerinfo import PeerInfo
 
     try:
         multi = Multiaddr(addr)
@@ -640,12 +641,12 @@ def _rendezvous_peer_id(bootstrap_addrs):
         try:
             multi = Multiaddr(addr)
             value = multi.value_for_protocol("p2p")
-        except Exception:
+        except Exception:  # noqa: S112 - a bad bootstrap address is skipped
             continue
         if value:
             try:
                 return ID.from_base58(value)
-            except Exception:
+            except Exception:  # noqa: S112 - same: unusable peer id, keep looking
                 continue
     return None
 

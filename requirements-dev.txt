@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Development-only tools (CI runs these; the node itself does not need them).
+ruff>=0.6
+mypy>=1.11
+# test_ci.py parses the workflow file
+PyYAML>=6

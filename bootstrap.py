@@ -16,6 +16,7 @@ It prints its own multiaddr; pass that to ``main.py --bootstrap``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
 import signal
@@ -100,10 +101,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=".")
     parser.add_argument("--no-mdns", action="store_true")
     args = parser.parse_args(argv)
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         run(args.port, args.data_dir, not args.no_mdns)
-    except KeyboardInterrupt:
-        pass
     return 0
 
 

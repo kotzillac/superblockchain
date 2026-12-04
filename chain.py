@@ -16,15 +16,19 @@ from dataclasses import dataclass, field
 import blake3
 
 import db
-import p2p
 import identity
+import p2p
 import smartcontract
 from dHeavyHash import dHeavyHash
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("dochacoin.chain")
 
-BLAKE3 = lambda x: blake3.blake3(x).digest()
+
+def BLAKE3(data: bytes) -> bytes:
+    return blake3.blake3(data).digest()
+
+
 ZERO_HASH = b"\x00" * 32
 GENESIS_SENDER = b"\x00" * 20
 BLOCK_INTERVAL = 1  # seconds between blocks (target)
@@ -86,7 +90,7 @@ class Transaction:
     def serialize(self) -> bytes:
         return self.unsigned_serialize() + bytes(self.pubkey) + bytes(self.signature)
 
-    def signed(self, wallet) -> "Transaction":
+    def signed(self, wallet) -> Transaction:
         """Return a copy of this transaction signed by ``wallet``."""
         tx = Transaction(
             sender=self.sender, receiver=self.receiver, amount=self.amount,
@@ -109,7 +113,7 @@ class Transaction:
                                self.signature)
 
     @classmethod
-    def deserialize(cls, raw: bytes) -> "Transaction":
+    def deserialize(cls, raw: bytes) -> Transaction:
         if len(raw) < 20 + 20 + 32 + 1 + 8 + 8 + 4 + 4 + 96:
             raise ValueError("unsigned transaction")
         off = 0
@@ -158,7 +162,7 @@ class Transaction:
         }
 
     @classmethod
-    def from_dict(cls, d: dict) -> "Transaction":
+    def from_dict(cls, d: dict) -> Transaction:
         return cls(
             sender=bytes.fromhex(d.get("sender", "")),
             receiver=bytes.fromhex(d.get("receiver", "")),
@@ -272,7 +276,7 @@ class Block:
         return b"".join(out)
 
     @classmethod
-    def deserialize(cls, raw: bytes) -> "Block":
+    def deserialize(cls, raw: bytes) -> Block:
         if len(raw) < 32 + 32 + 8 + 8 + 32 + 8 + 20 + 4:
             raise ValueError("block too short")
         off = 0
@@ -316,7 +320,7 @@ class Block:
         }
 
     @classmethod
-    def from_dict(cls, d: dict) -> "Block":
+    def from_dict(cls, d: dict) -> Block:
         return cls(
             transactions=[Transaction.from_dict(t) for t in d.get("transactions", [])],
             previous_hash=bytes.fromhex(d.get("previous_hash", "")) or ZERO_HASH,
@@ -578,7 +582,10 @@ def add_block(block: Block) -> bool:
 def create_genesis() -> Block:
     """Create (and persist) the genesis block if the chain is empty."""
     if db.get_height() >= 0:
-        return load_block(db.get_height())
+        existing = load_block(db.get_height())
+        if existing is None:
+            raise RuntimeError("chain height is set but the tip block is missing")
+        return existing
     block = Block(
         transactions=[],
         previous_hash=ZERO_HASH,

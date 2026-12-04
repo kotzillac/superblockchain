@@ -32,8 +32,9 @@ import struct
 from dataclasses import dataclass, field
 
 import blake3
-import dvm
+
 import db
+import dvm
 
 # Syscall numbers
 SYS_SLOAD = 1
@@ -166,11 +167,27 @@ def _i(imm: int, rs1: int, funct3: int, rd: int, opcode: int) -> int:
 
 
 def _s(imm: int, rs2: int, rs1: int, funct3: int, opcode: int) -> int:
-    return (((imm >> 5) & 0x7F) << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | ((imm & 0x1F) << 7) | opcode
+    return (
+        (((imm >> 5) & 0x7F) << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (funct3 << 12)
+        | ((imm & 0x1F) << 7)
+        | opcode
+    )
 
 
 def _b(imm: int, rs2: int, rs1: int, funct3: int, opcode: int) -> int:
-    return (((imm >> 12) & 1) << 31) | (((imm >> 5) & 0x3F) << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (((imm >> 1) & 0xF) << 8) | (((imm >> 11) & 1) << 7) | opcode
+    return (
+        (((imm >> 12) & 1) << 31)
+        | (((imm >> 5) & 0x3F) << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (funct3 << 12)
+        | (((imm >> 1) & 0xF) << 8)
+        | (((imm >> 11) & 1) << 7)
+        | opcode
+    )
 
 
 def _u(imm20: int, rd: int, opcode: int) -> int:
@@ -178,7 +195,14 @@ def _u(imm20: int, rd: int, opcode: int) -> int:
 
 
 def _j(imm: int, rd: int, opcode: int) -> int:
-    return (((imm >> 20) & 1) << 31) | (((imm >> 1) & 0x3FF) << 21) | (((imm >> 11) & 1) << 20) | (((imm >> 12) & 0xFF) << 12) | (rd << 7) | opcode
+    return (
+        (((imm >> 20) & 1) << 31)
+        | (((imm >> 1) & 0x3FF) << 21)
+        | (((imm >> 11) & 1) << 20)
+        | (((imm >> 12) & 0xFF) << 12)
+        | (rd << 7)
+        | opcode
+    )
 
 
 def assemble(*words: int) -> bytes:
