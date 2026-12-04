@@ -17,6 +17,7 @@ import blake3
 
 import db
 import p2p
+import identity
 import smartcontract
 from dHeavyHash import dHeavyHash
 
@@ -28,10 +29,24 @@ ZERO_HASH = b"\x00" * 32
 GENESIS_SENDER = b"\x00" * 20
 BLOCK_INTERVAL = 1  # seconds between blocks (target)
 MAX_TXS_PER_BLOCK = 1000
+SCHEMA = 2
+BLOCK_REWARD = 50
+GENESIS_TIMESTAMP = 1735689600  # 2025-01-01T00:00:00Z, fixed so every node agrees
+GENESIS_MINER = b"\x00" * 20
+MAX_TX_SIZE = 128 * 1024
+MAX_BLOCK_SIZE = 4 * 1024 * 1024
+MAX_TX_GAS = 10_000_000        # per transaction; dvm treats gas as the only bound
+MAX_BLOCK_GAS = 50_000_000     # per block, sum over transactions
+MAX_FUTURE_SKEW = 120          # seconds a block timestamp may lead local time
+TX_SIGNING_PREFIX = b"dochacoin:tx:v2:"
 INITIAL_TARGET = 1 << 248  # ~8 leading zero bits; retargeted every 10 blocks
 RETARGET_INTERVAL = 10
 MIN_TARGET = 1 << 200
 MAX_TARGET = 1 << 252
+
+
+class IncompatibleChain(Exception):
+    """The data directory was written by an older, incompatible schema."""
 
 
 # ---------------------------------------------------------------------------
@@ -48,24 +63,52 @@ class Transaction:
     kind: int = 0
     gas: int = 0
     data: bytes = b""  # bytecode (deploy) or calldata words (call)
+    nonce: int = 0
+    pubkey: bytes = b""
+    signature: bytes = b""
 
-    def serialize(self) -> bytes:
+    def unsigned_serialize(self) -> bytes:
+        """Bytes covered by the signature (everything before pubkey/signature)."""
         return (
             bytes(self.sender).ljust(20, b"\x00")[:20]
             + bytes(self.receiver).ljust(20, b"\x00")[:20]
             + int(self.amount).to_bytes(32, "big", signed=self.amount < 0)
             + bytes([self.kind & 0xFF])
             + int(self.gas).to_bytes(8, "big")
+            + int(self.nonce).to_bytes(8, "big")
             + len(self.additional_info).to_bytes(4, "big")
             + bytes(self.additional_info)
             + len(self.data).to_bytes(4, "big")
             + bytes(self.data)
         )
 
+    def serialize(self) -> bytes:
+        return self.unsigned_serialize() + bytes(self.pubkey) + bytes(self.signature)
+
+    def signed(self, wallet) -> "Transaction":
+        """Return a copy of this transaction signed by ``wallet``."""
+        tx = Transaction(
+            sender=self.sender, receiver=self.receiver, amount=self.amount,
+            additional_info=self.additional_info, kind=self.kind,
+            gas=self.gas, data=self.data, nonce=self.nonce,
+            pubkey=bytes(wallet.public_key),
+        )
+        tx.signature = wallet.sign(TX_SIGNING_PREFIX + tx.unsigned_serialize())
+        return tx
+
+    def verify(self) -> bool:
+        """True when pubkey matches sender and the signature is valid."""
+        if len(self.pubkey) != 32 or len(self.signature) != 64:
+            return False
+        if identity.address_from_pubkey(self.pubkey) != bytes(self.sender):
+            return False
+        return identity.verify(self.pubkey, TX_SIGNING_PREFIX + self.unsigned_serialize(),
+                               self.signature)
+
     @classmethod
     def deserialize(cls, raw: bytes) -> "Transaction":
-        if len(raw) < 20 + 20 + 32 + 1 + 8 + 4 + 4:
-            raise ValueError("transaction too short")
+        if len(raw) < 20 + 20 + 32 + 1 + 8 + 8 + 4 + 4 + 96:
+            raise ValueError("unsigned transaction")
         off = 0
         sender, receiver = raw[off:off + 20], raw[off + 20:off + 40]
         off += 40
@@ -75,6 +118,8 @@ class Transaction:
         off += 1
         gas = int.from_bytes(raw[off:off + 8], "big")
         off += 8
+        nonce = int.from_bytes(raw[off:off + 8], "big")
+        off += 8
         info_len = int.from_bytes(raw[off:off + 4], "big")
         off += 4
         info = raw[off:off + info_len]
@@ -82,9 +127,15 @@ class Transaction:
         data_len = int.from_bytes(raw[off:off + 4], "big")
         off += 4
         data = raw[off:off + data_len]
+        off += data_len
         if len(info) != info_len or len(data) != data_len:
             raise ValueError("transaction truncated")
-        return cls(sender, receiver, amount, info, kind, gas, data)
+        pubkey = raw[off:off + 32]
+        signature = raw[off + 32:off + 96]
+        if len(pubkey) != 32 or len(signature) != 64:
+            raise ValueError("unsigned transaction")
+        return cls(sender, receiver, amount, info, kind, gas, data, nonce,
+                   pubkey, signature)
 
     def hash(self) -> bytes:
         return BLAKE3(self.serialize())
@@ -97,7 +148,10 @@ class Transaction:
             "additional_info": self.additional_info.hex(),
             "kind": self.kind,
             "gas": self.gas,
+            "nonce": self.nonce,
             "data": self.data.hex(),
+            "pubkey": self.pubkey.hex(),
+            "signature": self.signature.hex(),
         }
 
     @classmethod
@@ -110,6 +164,9 @@ class Transaction:
             kind=int(d.get("kind", 0)),
             gas=int(d.get("gas", 0)),
             data=bytes.fromhex(d.get("data", "")),
+            nonce=int(d.get("nonce", 0)),
+            pubkey=bytes.fromhex(d.get("pubkey", "")),
+            signature=bytes.fromhex(d.get("signature", "")),
         )
 
 
@@ -187,6 +244,7 @@ class Block:
     timestamp: int = 0
     merkle_root: bytes = ZERO_HASH
     height: int = 0
+    miner: bytes = GENESIS_MINER
 
     def header_bytes(self) -> bytes:
         return (
@@ -196,6 +254,7 @@ class Block:
             + int(self.nonce).to_bytes(8, "big")
             + int(self.target).to_bytes(32, "big")
             + int(self.height).to_bytes(8, "big")
+            + bytes(self.miner).ljust(20, b"\x00")[:20]
         )
 
     def hash(self) -> bytes:
@@ -211,7 +270,7 @@ class Block:
 
     @classmethod
     def deserialize(cls, raw: bytes) -> "Block":
-        if len(raw) < 32 + 32 + 8 + 8 + 32 + 8 + 4:
+        if len(raw) < 32 + 32 + 8 + 8 + 32 + 8 + 20 + 4:
             raise ValueError("block too short")
         off = 0
         previous_hash = raw[off:off + 32]
@@ -226,6 +285,8 @@ class Block:
         off += 32
         height = int.from_bytes(raw[off:off + 8], "big")
         off += 8
+        miner = raw[off:off + 20]
+        off += 20
         count = int.from_bytes(raw[off:off + 4], "big")
         off += 4
         txs = []
@@ -236,7 +297,7 @@ class Block:
             off += 4
             txs.append(Transaction.deserialize(raw[off:off + tx_len]))
             off += tx_len
-        return cls(txs, previous_hash, nonce, target, timestamp, root, height)
+        return cls(txs, previous_hash, nonce, target, timestamp, root, height, miner)
 
     def to_dict(self) -> dict:
         return {
@@ -247,6 +308,7 @@ class Block:
             "timestamp": self.timestamp,
             "merkle_root": self.merkle_root.hex(),
             "height": self.height,
+            "miner": self.miner.hex(),
             "hash": self.hash().hex(),
         }
 
@@ -260,6 +322,7 @@ class Block:
             timestamp=int(d.get("timestamp", 0)),
             merkle_root=bytes.fromhex(d.get("merkle_root", "")) or ZERO_HASH,
             height=int(d.get("height", 0)),
+            miner=bytes.fromhex(d.get("miner", "")) or GENESIS_MINER,
         )
 
 
@@ -289,10 +352,103 @@ def mine_block(block: Block) -> Block:
         nonce += 1
 
 
-def validate_block(block: Block, prev_block: Block | None) -> bool:
+def balance_key(address: bytes) -> bytes:
+    """Storage key under which an address balance lives."""
+    return bytes(address).ljust(32, b"\x00")[:32]
+
+
+def balance_of(address: bytes) -> int:
+    return db.readbc(balance_key(address))
+
+
+def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
+    """Consensus rules for one transaction inside a block."""
+    if len(tx.serialize()) > MAX_TX_SIZE:
+        return False
+    if tx.kind not in (0, 1, 2):
+        return False
+    if tx.gas < 0 or tx.gas > MAX_TX_GAS:
+        return False
+    if tx.nonce != expected_nonce:
+        return False
+    if not tx.verify():
+        return False
+    if tx.kind == 0:
+        if tx.amount <= 0:
+            return False
+        if balance < tx.amount:
+            return False
+    return True
+
+
+def _execute_block(block: Block) -> tuple[dict, dict, dict] | None:
+    """Apply a block to an overlay.
+
+    Returns ``(storage, code, nonces)`` or ``None`` when any transaction is
+    invalid.  Nothing is persisted here; ``add_block`` commits the result.
+    """
+    storage: dict = {}
+    code: dict = {}
+    nonces: dict[bytes, int] = {}
+
+    def reader(key: bytes) -> int:
+        return storage.get(key, db.readbc(key))
+
+    def nonce_of(address: bytes) -> int:
+        return nonces.get(address, db.read_nonce(address))
+
+    def sender_balance(address: bytes) -> int:
+        return reader(balance_key(address))
+
+    if any(block.miner):
+        miner_key = balance_key(block.miner)
+        storage[miner_key] = reader(miner_key) + BLOCK_REWARD
+
+    total_gas = 0
+    for tx in block.transactions:
+        total_gas += tx.gas
+        if total_gas > MAX_BLOCK_GAS:
+            return None
+        if not validate_tx(tx, sender_balance(tx.sender), nonce_of(tx.sender)):
+            return None
+        nonces[bytes(tx.sender)] = nonce_of(tx.sender) + 1
+        if tx.kind == 1:  # deploy
+            address = smartcontract.contract_address(tx.data)
+            code[address] = bytes(tx.data)
+        elif tx.kind == 2:  # contract call
+            bytecode = code.get(tx.receiver, db.read_code(tx.receiver))
+            if bytecode is None:
+                continue
+            args = [
+                int.from_bytes(tx.data[i:i + 32], "big")
+                for i in range(0, len(tx.data) - 31, 32)
+            ]
+            result = smartcontract.execute_contract(
+                bytecode, tx.receiver, tx.sender, args,
+                min(tx.gas or 100_000, MAX_TX_GAS), reader,
+            )
+            if result.success:
+                storage.update(result.writes)
+        else:  # plain transfer
+            sender_key = balance_key(tx.sender)
+            receiver_key = balance_key(tx.receiver)
+            sender_bal = storage.get(sender_key, db.readbc(sender_key))
+            receiver_bal = storage.get(receiver_key, db.readbc(receiver_key))
+            storage[sender_key] = sender_bal - tx.amount
+            storage[receiver_key] = receiver_bal + tx.amount
+    return storage, code, nonces
+
+
+def _validate_header(block: Block, prev_block: Block | None) -> bool:
     if block.merkle_root != merkle_root([tx.serialize() for tx in block.transactions]):
         return False
     if int.from_bytes(block.hash(), "big") >= block.target:
+        return False
+    if len(block.serialize()) > MAX_BLOCK_SIZE:
+        return False
+    if len(block.transactions) > MAX_TXS_PER_BLOCK:
+        return False
+    if block.height > 0 and block.timestamp > time.time() + MAX_FUTURE_SKEW:
         return False
     if prev_block is not None:
         if block.previous_hash != prev_block.hash():
@@ -301,7 +457,15 @@ def validate_block(block: Block, prev_block: Block | None) -> bool:
             return False
         if block.target != compute_target(block.height, prev_block):
             return False
+        if block.timestamp <= prev_block.timestamp:
+            return False
     return True
+
+
+def validate_block(block: Block, prev_block: Block | None) -> bool:
+    if not _validate_header(block, prev_block):
+        return False
+    return _execute_block(block) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -319,7 +483,20 @@ def load_block(height: int) -> Block | None:
 
 
 def loadblockchain() -> None:
-    """Load the chain from RocksDB into memory."""
+    """Load the chain from RocksDB into memory, rejecting legacy data dirs."""
+    schema = db.get_schema()
+    if schema is None:
+        if db.get_height() >= 0:
+            raise IncompatibleChain(
+                "data directory uses the pre-signature schema; "
+                "remove it and resync from the network"
+            )
+        db.set_schema(SCHEMA)
+    elif schema < SCHEMA:
+        raise IncompatibleChain(
+            f"data directory schema {schema} is older than {SCHEMA}; "
+            "remove it and resync from the network"
+        )
     blockchain.clear()
     height = 0
     while True:
@@ -331,43 +508,6 @@ def loadblockchain() -> None:
     log.info("Loaded %d blocks (tip height %d)", len(blockchain), db.get_height())
 
 
-def _apply_transactions(block: Block) -> tuple[dict, dict]:
-    """Execute block transactions; returns (storage writes, code writes)."""
-    storage: dict = {}
-    code: dict = {}
-
-    def reader(key: bytes) -> int:
-        return storage.get(key, db.readbc(key))
-
-    for tx in block.transactions:
-        if tx.kind == 1:  # deploy
-            address = smartcontract.contract_address(tx.data)
-            code[address] = bytes(tx.data)
-        elif tx.kind == 2:  # contract call
-            bytecode = code.get(tx.receiver, db.read_code(tx.receiver))
-            if bytecode is None:
-                continue
-            args = [
-                int.from_bytes(tx.data[i:i + 32], "big")
-                for i in range(0, len(tx.data) - 31, 32)
-            ]
-            result = smartcontract.execute_contract(
-                bytecode, tx.receiver, tx.sender, args, tx.gas or 100_000, reader
-            )
-            if result.success:
-                storage.update(result.writes)
-        else:  # plain transfer: sender balance -= amount, receiver += amount
-            sender_key = bytes(tx.sender).ljust(32, b"\x00")[:32]
-            receiver_key = bytes(tx.receiver).ljust(32, b"\x00")[:32]
-            sender_bal = storage.get(sender_key, db.readbc(sender_key))
-            receiver_bal = storage.get(receiver_key, db.readbc(receiver_key))
-            if sender_bal < tx.amount:
-                continue
-            storage[sender_key] = sender_bal - tx.amount
-            storage[receiver_key] = receiver_bal + tx.amount
-    return storage, code
-
-
 def add_block(block: Block) -> bool:
     """Validate and append a block; persists it atomically with its writes."""
     with _lock:
@@ -376,8 +516,12 @@ def add_block(block: Block) -> bool:
             return False
         if not validate_block(block, prev):
             return False
-        storage, code = _apply_transactions(block)
-        db.commit_block(block.height, block.serialize(), block.hash(), storage, code)
+        result = _execute_block(block)
+        if result is None:
+            return False
+        storage, code, nonces = result
+        db.commit_block(block.height, block.serialize(), block.hash(), storage, code,
+                        nonces=nonces)
         blockchain.append(block)
         # Drop included transactions from the mempool
         included = {tx.hash() for tx in block.transactions}
@@ -394,25 +538,49 @@ def create_genesis() -> Block:
         transactions=[],
         previous_hash=ZERO_HASH,
         target=INITIAL_TARGET,
-        timestamp=int(time.time()),
+        timestamp=GENESIS_TIMESTAMP,
         height=0,
+        miner=GENESIS_MINER,
     )
     mine_block(block)
     db.commit_block(0, block.serialize(), block.hash())
+    db.set_schema(SCHEMA)
     blockchain.append(block)
     log.info("Genesis block created")
     return block
 
 
+def next_nonce(address: bytes) -> int:
+    """Nonce the next transaction from ``address`` must carry."""
+    with _lock:
+        queued = sum(1 for t in mempool if bytes(t.sender) == bytes(address))
+        return db.read_nonce(address) + queued
+
+
 def add_transaction(tx: Transaction) -> bool:
     with _lock:
+        if tx.kind not in (0, 1, 2):
+            return False
+        if tx.gas < 0 or tx.gas > MAX_TX_GAS:
+            return False
+        if len(tx.serialize()) > MAX_TX_SIZE:
+            return False
+        if tx.kind == 0:
+            if tx.amount <= 0:
+                return False
+            if balance_of(tx.sender) < tx.amount:
+                return False
+        if not tx.verify():
+            return False
+        if tx.nonce != next_nonce(tx.sender):
+            return False
         if any(t.hash() == tx.hash() for t in mempool):
             return False
         mempool.append(tx)
         return True
 
 
-def mine_once() -> Block | None:
+def mine_once(miner: bytes = GENESIS_MINER) -> Block | None:
     """Mine one block from the mempool (used by --mine and tests)."""
     with _lock:
         prev = blockchain[-1] if blockchain else None
@@ -422,8 +590,9 @@ def mine_once() -> Block | None:
             transactions=txs,
             previous_hash=prev.hash() if prev else ZERO_HASH,
             target=compute_target(height, prev),
-            timestamp=int(time.time()),
+            timestamp=max(int(time.time()), (prev.timestamp + 1) if prev else 0),
             height=height,
+            miner=bytes(miner).ljust(20, b"\x00")[:20],
         )
         mine_block(block)
         if add_block(block):
@@ -450,3 +619,30 @@ def on_block_received(block_data: dict) -> bool:
     except (ValueError, TypeError):
         return False
     return add_block(block)
+
+
+def on_sync_request(from_height: int, max_blocks: int) -> list[dict]:
+    """Blocks starting at ``from_height`` for a syncing peer."""
+    with _lock:
+        start = max(0, int(from_height))
+        return [b.to_dict() for b in blockchain[start:start + int(max_blocks)]]
+
+
+def sync_info() -> dict:
+    """Our chain tip and genesis identity, for the p2p status handshake."""
+    with _lock:
+        tip = blockchain[-1] if blockchain else None
+        return {
+            "height": tip.height if tip else -1,
+            "tip": tip.hash() if tip else ZERO_HASH,
+            "genesis": GENESIS_HASH,
+        }
+
+
+def _compute_genesis_hash() -> bytes:
+    block = Block(transactions=[], previous_hash=ZERO_HASH, target=INITIAL_TARGET,
+                  timestamp=GENESIS_TIMESTAMP, height=0, miner=GENESIS_MINER)
+    return mine_block(block).hash()
+
+
+GENESIS_HASH = _compute_genesis_hash()
