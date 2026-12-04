@@ -193,7 +193,9 @@ class NodeController:
             return True
         # A node that has no peers at all must not stay gated forever: an
         # isolated single-node network is a legitimate deployment.
-        if not state.get("peers") and (
+        # Only a POSITIVELY observed zero peers may open the gate on timeout;
+        # missing data must not (it would defeat the gate).
+        if state.get("peers") == 0 and (
                 time.monotonic() - self._gate_started >= SYNC_GATE_TIMEOUT):
             log.info("sync gate opened after %.0fs without peers", SYNC_GATE_TIMEOUT)
             self._synced = True

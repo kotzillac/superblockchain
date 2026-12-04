@@ -50,12 +50,29 @@ class TestPureHelpers(unittest.TestCase):
 
     def test_sync_reply_genesis_matches_local_status(self):
         # status reply must be comparable with _local_status; both hex here.
-        node = p2p.P2PNode(sync_info=lambda: {"height": 4, "tip": b"\x11" * 32,
-                                              "genesis": b"\x22" * 32})
+        node = p2p.P2PNode(sync_info=lambda: {"height": 3, "tip": b"T" * 32,
+                                              "genesis": b"G" * 32})
         reply = node.sync_reply({"type": "status"})
         local = node._local_status()
         self.assertEqual(reply["genesis"], local["genesis"].hex())
         self.assertEqual(reply["tip"], local["tip"].hex())
+
+    def test_sync_state_reports_peer_count(self):
+        # The mining gate needs to tell "no peers" from "unknown".
+        node = p2p.P2PNode(sync_info=lambda: {"height": 3,
+                                              "tip": b"TIP" * 8,
+                                              "genesis": b"GEN" * 8})
+        state = node.sync_state()
+        self.assertIn("peers", state)
+        self.assertEqual(state["peers"], 0)
+        self.assertFalse(state["synced"])
+
+    def test_caught_up_requires_matching_tip(self):
+        local = {"height": 5, "tip": "aa" * 32, "genesis": "00" * 32}
+        same = {"height": 5, "tip": "aa" * 32, "genesis": "00" * 32}
+        forked = {"height": 5, "tip": "bb" * 32, "genesis": "00" * 32}
+        self.assertTrue(p2p.is_caught_up(same, local))
+        self.assertFalse(p2p.is_caught_up(forked, local))
 
     def test_seen_cache_is_bounded_by_digest(self):
         node = p2p.P2PNode()

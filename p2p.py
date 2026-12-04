@@ -123,6 +123,19 @@ def _hex(value) -> str:
     return str(value or "")
 
 
+def is_caught_up(remote_status: dict, local_status: dict) -> bool:
+    """True only when the peer reports the exact tip we already validated.
+
+    A peer's self-reported height alone is not enough to declare the node
+    synced: a lying or forked peer would otherwise open the mining gate.
+    """
+    if _hex(remote_status.get("genesis")) != _hex(local_status.get("genesis")):
+        return False
+    if int(remote_status.get("height", -1)) != int(local_status.get("height", -1)):
+        return False
+    return _hex(remote_status.get("tip")) == _hex(local_status.get("tip"))
+
+
 def sync_plan_for_peer(remote_status: dict, local_status: dict) -> tuple[int, int] | None:
     """Like :func:`sync_plan`, but refuses a peer on a different network.
 
@@ -233,7 +246,9 @@ class P2PNode:
                 height = int(self.sync_info().get("height", -1))
             except Exception:
                 height = -1
-        return {"synced": self._synced.is_set(), "height": height}
+        with self._lock:
+            peers = len(self._peers)
+        return {"synced": self._synced.is_set(), "height": height, "peers": peers}
 
     def broadcast_transaction(self, tx_data: dict) -> None:
         self._outbound.put((TOPIC_TX, tx_data))
@@ -500,8 +515,8 @@ class P2PNode:
             if _hex(remote.get("genesis")) != _hex(local.get("genesis")):
                 log.warning("peer %s is on a different network (genesis mismatch)", peer)
                 continue
-            if remote.get("height", -1) <= local["height"]:
-                self._synced.set()      # caught up with this peer
+            if is_caught_up(remote, local):
+                self._synced.set()      # same validated tip, not just a claim
             plan = sync_plan_for_peer(remote, local)
             if plan is None:
                 continue
