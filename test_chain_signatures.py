@@ -197,6 +197,20 @@ class TestMempoolPoisoning(unittest.TestCase):
         self.assertIsNotNone(block, "mining must never stall on a bad mempool")
         self.assertEqual(db.get_height(), block.height)
 
+    def test_gas_overflow_keeps_transaction_for_next_block(self):
+        # A transaction that does not fit this block must not be deleted.
+        tx = chain.Transaction(self.w.address, self.receiver, 1,
+                               nonce=chain.next_nonce(self.w.address),
+                               pubkey=self.w.public_key).signed(self.w)
+        self.assertTrue(chain.add_transaction(tx))
+        saved = chain.MAX_TX_SIZE
+        try:
+            chain.MAX_TX_SIZE = 0            # nothing fits this block
+            chain.mine_once(miner=self.w.address)
+        finally:
+            chain.MAX_TX_SIZE = saved
+        self.assertIn(tx, chain.mempool, "a valid tx was deleted from the mempool")
+
 
 class TestIncompatibleSchema(unittest.TestCase):
     def setUp(self):

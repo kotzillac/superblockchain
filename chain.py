@@ -597,9 +597,10 @@ def add_transaction(tx: Transaction) -> bool:
 def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
     """Pick affordable transactions for the next block.
 
-    Returns ``(selected, rejected)``.  Rejected transactions cannot ever be
-    included (bad nonce ordering after a gap, unaffordable transfer), so the
-    caller drops them from the mempool instead of retrying forever.
+    Returns ``(selected, rejected)``.  Only permanently invalid transactions
+    are rejected (bad signature, self-transfer, non-positive amount, nonce
+    already used).  Transactions that merely do not fit this block — gas or
+    size caps, a nonce gap — stay in the mempool and get retried next round.
     """
     selected: list[Transaction] = []
     rejected: list[Transaction] = []
@@ -615,7 +616,10 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
         if len(selected) >= limit:
             break
         expected = nonces.get(bytes(tx.sender), db.read_nonce(tx.sender))
-        if tx.nonce != expected or not tx.verify():
+        if tx.nonce < expected:
+            rejected.append(tx)        # nonce already spent: permanently invalid
+            continue
+        if not tx.verify() or tx.kind not in (0, 1, 2):
             rejected.append(tx)
             continue
         if tx.kind == 0:
@@ -623,11 +627,13 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
                 rejected.append(tx)
                 continue
             if bal(tx.sender) < tx.amount:
-                rejected.append(tx)
+                rejected.append(tx)    # cannot be paid yet, drop it
                 continue
+        if tx.nonce != expected:
+            continue                   # nonce gap: wait for the gap filler
         if gas + tx.gas > MAX_BLOCK_GAS or len(tx.serialize()) > MAX_TX_SIZE:
-            rejected.append(tx)
-            continue
+            break                      # block is full; the rest waits
+
         gas += tx.gas
         nonces[bytes(tx.sender)] = expected + 1
         if tx.kind == 0:
