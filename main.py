@@ -20,12 +20,21 @@ import sys
 import threading
 
 import db
+import logs
 import node
 import p2p
 
-logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("dochacoin")
+
+
+def configure_logging(tui_mode: bool) -> logs.LogStore | None:
+    """Configure logging before anything else starts.
+
+    In TUI mode this must run *before* the interface: Textual captures stray
+    output by swapping ``sys.stderr``, and a console handler created earlier
+    would keep writing to the real terminal, over the interface.
+    """
+    return logs.configure_logging(tui_mode=tui_mode)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -78,6 +87,7 @@ def run_headless(controller: node.NodeController, mine: bool) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    store = configure_logging(tui_mode=not args.headless)
     data_dir = configure_data_dir(args.data_dir)
 
     controller = node.NodeController(data_dir, port=args.port,
@@ -90,7 +100,9 @@ def main(argv: list[str] | None = None) -> int:
             run_headless(controller, args.mine)
         else:
             import tui
-            tui.DochacoinApp(controller).run()
+            # Boot records (P2P listening, sync peer, wallet) are already in
+            # the store; hand it to the app so its log page shows them.
+            tui.DochacoinApp(controller, log_store=store).run()
     except KeyboardInterrupt:
         pass
     finally:

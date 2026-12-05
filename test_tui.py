@@ -3,7 +3,7 @@ import asyncio
 import logging
 import unittest
 
-from textual.widgets import Checkbox, RichLog, Static, TabbedContent, TabPane
+from textual.widgets import Button, Checkbox, RichLog, Static, TabbedContent, TabPane
 
 import tui
 
@@ -211,6 +211,37 @@ class TestLogsPage(unittest.TestCase):
         self.assertGreater(view_region.height, 5)
         self.assertLessEqual(view_region.right, screen_region.right)
         self.assertLessEqual(view_region.bottom, screen_region.bottom)
+
+
+class TestLayoutAtSmallSizes(unittest.TestCase):
+    def test_status_line_is_not_clipped_on_a_narrow_terminal(self):
+        # The peer id plus address do not fit 80 columns; a fixed height cut
+        # the balance line off the bottom of the widget.
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause()
+                line = app.query_one("#status-line", Static)
+                text = str(line.render())
+                line_height = text.count("\n") + 1
+                return line.region.height, line_height
+
+        widget_height, content_lines = run(go())
+        self.assertGreaterEqual(widget_height, content_lines)
+
+    def test_contract_form_scrolls_instead_of_covering_the_footer(self):
+        async def go():
+            app = tui.DochacoinApp(FakeController())
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause()
+                app.query_one(TabbedContent).active = "tab-contracts"
+                await pilot.pause()
+                form = app.query_one("#contracts-form")
+                call = app.query_one("#call", Button)
+                return form.scrollable_content_region.bottom, call.region.bottom
+
+        viewport_bottom, _call_bottom = run(go())
+        self.assertLessEqual(viewport_bottom, 23)   # the footer owns row 23
 
     def test_new_lines_appear_after_the_buffer_wraps(self):
         async def go():

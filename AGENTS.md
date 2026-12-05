@@ -16,6 +16,7 @@ Dochacoin (Superblockchain) — блокчейн с PoW на кастомном 
 |---|---|
 | `main.py` | CLI и точка входа: запускает TUI или `--headless` |
 | `tui.py` | Экраны и виджеты Textual |
+| `logs.py` | Настройка logging: консоль для `--headless`, `LogStore` для TUI |
 | `node.py` | `NodeController`: старт/стоп узла, майнинг, кошелёк, контракты |
 | `chain.py` | Транзакции, блоки, Merkle, PoW, состояние цепи |
 | `p2p.py` | libp2p-узел: GossipSub, discovery, синхронизация, синхронный API |

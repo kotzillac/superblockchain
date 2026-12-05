@@ -28,8 +28,8 @@ from libp2p import FileSystemKeyStore, new_host
 from libp2p.discovery.rendezvous import RendezvousService
 from multiaddr import Multiaddr
 
-logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s %(levelname)s %(name)s %(message)s")
+import logs
+
 log = logging.getLogger("dochacoin.bootstrap")
 
 NAMESPACE = "/dochacoin/1"
@@ -101,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=".")
     parser.add_argument("--no-mdns", action="store_true")
     args = parser.parse_args(argv)
+    logs.configure_logging(tui_mode=False)
     with contextlib.suppress(KeyboardInterrupt):
         run(args.port, args.data_dir, not args.no_mdns)
     return 0

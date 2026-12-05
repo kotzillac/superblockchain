@@ -11,14 +11,11 @@ instead of taking the interface down.
 from __future__ import annotations
 
 import logging
-import threading
-import time
-from collections import deque
-from typing import ClassVar, NamedTuple
+from typing import ClassVar
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal
+from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import (
     Button,
     Checkbox,
@@ -34,71 +31,18 @@ from textual.widgets import (
     TextArea,
 )
 
+import logs
+from logs import LOG_CAPACITY, LOG_LEVELS, LogEntry, LogStore, format_log_entry
+
 log = logging.getLogger("dochacoin.tui")
 
 SHORT_HASH = 16
-LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
-LOG_CAPACITY = 2000
+SHORT_ID = 14
 
 
-class LogEntry(NamedTuple):
-    created: float
-    level: str
-    message: str
-
-
-class LogStore:
-    """Bounded log buffer shared by the node threads and the interface.
-
-    Log records arrive from the trio thread (P2P) and the miner thread, so the
-    buffer keeps its own lock.  The UI only ever polls
-    :meth:`entries` — it never touches a widget from a foreign thread.
-    """
-
-    def __init__(self, capacity: int = LOG_CAPACITY):
-        self._entries: deque[LogEntry] = deque(maxlen=capacity)
-        self._total = 0
-        self._lock = threading.Lock()
-
-    def add(self, level: str, message: str) -> None:
-        with self._lock:
-            self._entries.append(LogEntry(time.time(), level, message))
-            self._total += 1
-
-    def entries(self) -> list[LogEntry]:
-        with self._lock:
-            return list(self._entries)
-
-    def snapshot(self) -> tuple[int, list[LogEntry]]:
-        """Return the number of records ever added and the buffered tail.
-
-        The count keeps growing after the deque saturates, so a consumer can
-        tell how many records it has not seen yet — ``len(entries)`` alone
-        stops changing once the buffer is full.
-        """
-        with self._lock:
-            return self._total, list(self._entries)
-
-
-class TuiLogHandler(logging.Handler):
-    """Copies records from the standard logging tree into a :class:`LogStore`."""
-
-    def __init__(self, store: LogStore):
-        super().__init__(level=logging.DEBUG)
-        self.store = store
-        self.setFormatter(logging.Formatter("%(name)s: %(message)s"))
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            self.store.add(record.levelname, self.format(record))
-        except Exception:  # logging must never take the node down
-            self.handleError(record)
-
-
-def format_log_entry(entry: LogEntry) -> str:
-    stamp = time.strftime("%H:%M:%S", time.localtime(entry.created))
-    return f"{stamp} {entry.level:<8} {entry.message}"
-
+def shorten(value: str, width: int = SHORT_HASH) -> str:
+    """Clip an identifier to ``width`` and mark the cut with an ellipsis."""
+    return value[:width] + ("…" if len(value) > width else "")
 
 
 def format_stats(stats: dict) -> dict[str, str]:
@@ -106,16 +50,15 @@ def format_stats(stats: dict) -> dict[str, str]:
     mining = "вкл" if stats.get("mining") else "выкл"
     if stats.get("mining_pending"):
         mining = "ожидание синхронизации"
-    tip = str(stats.get("tip", ""))
     return {
         "height": str(stats.get("height", -1)),
-        "tip": tip[:SHORT_HASH] + ("…" if len(tip) > SHORT_HASH else ""),
+        "tip": shorten(str(stats.get("tip", ""))),
         "mempool": str(stats.get("mempool", 0)),
         "mining": mining,
         "peers": str(len(stats.get("peers") or [])),
         "balance": str(stats.get("balance", 0)),
         "address": str(stats.get("address", "")),
-        "peer_id": str(stats.get("peer_id", "")) or "—",
+        "peer_id": shorten(str(stats.get("peer_id", "")), SHORT_ID) or "—",
     }
 
 
@@ -126,12 +69,23 @@ class DochacoinApp(App):
        page grow past the footer and overlap the interface. */
     TabbedContent { height: 1fr; }
     TabPane { height: 1fr; }
-    #status-line { background: $boost; color: $text; padding: 0 1; height: 3; }
+    #status-line {
+        background: $boost;
+        color: $text;
+        padding: 0 1;
+        /* Content-sized: the peer id and address make a fixed height clip
+           the balance line.  Wrapping keeps every field visible on narrow
+           terminals instead of hiding the tail behind an ellipsis. */
+        height: auto;
+        min-height: 2;
+    }
     #overview-tables { height: 1fr; }
     .table { width: 1fr; height: 1fr; margin: 0 1; }
     #log-filters { height: 3; padding: 0 1; }
     #log-filters Checkbox { width: auto; margin: 0 1 0 0; }
     #logs-view { height: 1fr; border: round $primary; }
+    #contracts-form { height: 1fr; }
+    #contract-code { height: 1fr; min-height: 5; }
     .field-row { height: 3; }
     .field-row Label { width: 18; padding: 0 1; }
     .field-row Input { width: 1fr; }
@@ -147,11 +101,12 @@ class DochacoinApp(App):
         ("q", "quit", "Выход"),
     ]
 
-    def __init__(self, controller):
+    def __init__(self, controller, log_store: LogStore | None = None):
         super().__init__()
         self.controller = controller
-        self.log_store = LogStore()
-        self._log_handler: TuiLogHandler | None = None
+        # ``main.py`` builds the store before the node starts so that boot
+        # records survive; a bare app (tests) makes its own.
+        self.log_store = log_store if log_store is not None else LogStore()
         self._log_rendered = 0     # records painted into the log page so far
 
     # -- layout ------------------------------------------------------------
@@ -175,7 +130,7 @@ class DochacoinApp(App):
                     yield Input(placeholder="целое число", id="tx-amount")
                 with Horizontal(classes="field-row"):
                     yield Button("Отправить", id="send-tx", variant="primary")
-            with TabPane("Контракты", id="tab-contracts"):
+            with TabPane("Контракты", id="tab-contracts"), VerticalScroll(id="contracts-form"):
                 yield TextArea("", id="contract-code", language="markdown")
                 with Horizontal(classes="field-row"):
                     yield Button("Задеплоить", id="deploy", variant="primary")
@@ -200,8 +155,9 @@ class DochacoinApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
-        self._log_handler = TuiLogHandler(self.log_store)
-        logging.getLogger().addHandler(self._log_handler)
+        # Attach, never add blind: ``main.py`` may have already wired the same
+        # store, and a second handler would duplicate every record.
+        logs.attach_store(self.log_store)
         for table_id, columns in (
             ("peers-table", ("Пир",)),
             ("blocks-table", ("Выс.", "Хеш", "TX", "Майнер")),
@@ -215,9 +171,7 @@ class DochacoinApp(App):
         self.set_interval(0.25, self.refresh_logs)
 
     def on_unmount(self) -> None:
-        if self._log_handler is not None:
-            logging.getLogger().removeHandler(self._log_handler)
-            self._log_handler = None
+        logs.detach_store(self.log_store)
 
     # -- rendering ---------------------------------------------------------
 
