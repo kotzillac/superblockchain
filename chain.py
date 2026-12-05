@@ -470,15 +470,19 @@ def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
     return True
 
 
-def _execute_block(block: Block) -> tuple[dict, dict, dict] | None:
+def _execute_block(block: Block) -> tuple[dict, dict, dict, list] | None:
     """Apply a block to an overlay.
 
-    Returns ``(storage, code, nonces)`` or ``None`` when any transaction is
-    invalid.  Nothing is persisted here; ``add_block`` commits the result.
+    Returns ``(storage, code, nonces, results)`` or ``None`` when any
+    transaction is invalid.  ``results[i]`` is ``(status, gas_left,
+    return_data)`` computed for ``block.transactions[i]``: the miner writes
+    it into the transactions, and ``add_block`` checks the ones it received
+    against it.  Nothing is persisted here.
     """
     storage: dict = {}
     code: dict = {}
     nonces: dict[bytes, int] = {}
+    results: list[tuple[int, int, bytes]] = []
 
     def reader(key: bytes) -> int:
         return storage.get(key, db.read_raw(key))
@@ -504,16 +508,24 @@ def _execute_block(block: Block) -> tuple[dict, dict, dict] | None:
         if tx.kind == 1:  # deploy
             address = smartcontract.contract_address(tx.data)
             code[address] = bytes(tx.data)
+            results.append((0, tx.gas, b""))
         elif tx.kind == 2:  # contract call
             bytecode = code.get(tx.receiver, db.read_code(tx.receiver))
             if bytecode is None:
+                results.append((1, 0, b""))
                 continue
+            budget = min(tx.gas, MAX_TX_GAS)
             result = smartcontract.execute_contract(
                 bytecode, tx.receiver, tx.sender, bytes(tx.data),
-                min(tx.gas, MAX_TX_GAS), reader,
+                budget, reader,
             )
             if result.success:
                 storage.update(result.writes)
+            results.append((
+                0 if result.success else 1,
+                budget - result.gas_used,
+                result.return_data,
+            ))
         else:  # plain transfer
             sender_key = balance_key(tx.sender)
             receiver_key = balance_key(tx.receiver)
@@ -521,7 +533,8 @@ def _execute_block(block: Block) -> tuple[dict, dict, dict] | None:
             receiver_bal = storage.get(receiver_key, db.read_raw(receiver_key))
             storage[sender_key] = sender_bal - tx.amount
             storage[receiver_key] = receiver_bal + tx.amount
-    return storage, code, nonces
+            results.append((0, tx.gas, b""))
+    return storage, code, nonces, results
 
 
 def _validate_header(block: Block, prev_block: Block | None) -> bool:
@@ -617,7 +630,7 @@ def add_block(block: Block) -> bool:
         result = _execute_block(block)      # the only execution of this block
         if result is None:
             return False
-        storage, code, nonces = result
+        storage, code, nonces, _results = result
         db.commit_block(block.height, block.serialize(), block.hash(), storage, code,
                         nonces=nonces)
         blockchain.append(block)

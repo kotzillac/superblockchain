@@ -430,6 +430,37 @@ class TestChain(unittest.TestCase):
         with self.assertRaises(ValueError):
             chain.Transaction.deserialize(raw[:-3])
 
+    def test_execute_block_returns_call_results(self):
+        chain.loadblockchain()
+        chain.create_genesis()
+        self.fund()
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_SSTORE),
+            sc.addi(sc.A1, sc.ZERO, 0),
+            sc.addi(sc.A2, sc.ZERO, 42),
+            sc.ecall(),
+            sc.addi(sc.A1, sc.ZERO, 7),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
+            sc.ecall(),
+            sc.halt(),
+        )
+        address = sc.contract_address(code)
+        base = chain.next_nonce(self.w.address)
+        deploy = self.signed_tx(b"\x00" * 20, 0, kind=1, data=code, nonce=base)
+        call = self.signed_tx(address, 0, kind=2, gas=100_000, nonce=base + 1)
+        transfer = self.signed_tx(b"\x09" * 20, 1, nonce=base + 2)
+        block = chain.Block(transactions=[deploy, call, transfer],
+                            height=chain.blockchain[-1].height + 1)
+        result = chain._execute_block(block)
+        self.assertIsNotNone(result)
+        results = result[3]
+        self.assertEqual(len(results), 3)
+        self.assertEqual(results[0], (0, deploy.gas, b""))
+        self.assertEqual(results[1][0], 0)                 # success
+        self.assertEqual(results[1][2], (7).to_bytes(8, "big"))
+        self.assertLessEqual(results[1][1], call.gas)
+        self.assertEqual(results[2], (0, transfer.gas, b""))
+
     def test_tx_block_roundtrip(self):
         tx = self.signed_tx(b"\x02" * 20, 100, additional_info=b"info", kind=2, gas=5000)
         tx2 = chain.Transaction.deserialize(tx.serialize())
