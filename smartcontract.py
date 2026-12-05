@@ -58,7 +58,8 @@ SYS_BLAKE3 = 9
 SYS_SIGVERIFY = 10
 SYS_RETURN = 11
 
-DEFAULT_GAS = 100_000
+# Must cover SIGVERIFY_BASE_GAS so a single verification is affordable.
+DEFAULT_GAS = 200_000
 MASK256 = (1 << 256) - 1
 MASK160 = (1 << 160) - 1
 RETURN_DATA_SIZE = 8  # bytes kept from a syscall RETURN value
@@ -68,6 +69,9 @@ RETURN_DATA_SIZE = 8  # bytes kept from a syscall RETURN value
 GAS_PER_BYTE_BLAKE3 = 3
 GAS_PER_BYTE_SIGVERIFY = 20
 GAS_PER_BYTE_CALLDATA = 1
+# Fixed cost of one ed25519 verification, on top of the message bytes: an
+# empty-message verify still costs the node a full signature check.
+SIGVERIFY_BASE_GAS = 100_000
 # Upper bound for a single BLAKE3 / SIGVERIFY message, so one call cannot
 # force a multi-megabyte host allocation regardless of the gas balance.
 MAX_HASH_BYTES = 1 << 20
@@ -132,14 +136,31 @@ class _Host:
             self.return_data = (ret.value & 0xFFFFFFFF).to_bytes(8, "big")
             self.returned = True
             raise Revert() from None
+
+    @staticmethod
+    def _read(addr: int, size: int) -> bytes:
+        """Read VM memory; an out-of-range pointer is a contract fault.
+
+        Only this deterministic MemoryError (a bad pointer the contract
+        chose) turns into a revert.  Allocation failures elsewhere are real
+        node errors and must propagate, never fork consensus silently.
+        """
+        try:
+            return dvm.read_mem(addr, size)
         except MemoryError:
-            # A bad pointer is a contract fault, never a node crash.
             raise Revert() from None
 
     @staticmethod
-    def _pay(bytes_charged: int, price: int) -> None:
+    def _write(addr: int, data: bytes) -> None:
+        try:
+            dvm.write_mem(addr, data)
+        except MemoryError:
+            raise Revert() from None
+
+    @staticmethod
+    def _pay(bytes_charged: int, price: int, base: int = 0) -> None:
         """Charge gas for host work; revert when the call cannot afford it."""
-        if not dvm.charge_gas(bytes_charged * price):
+        if not dvm.charge_gas(base + bytes_charged * price):
             raise Revert()
 
     def _dispatch(self, a0: int, a1: int, a2: int, a3: int,
@@ -167,20 +188,22 @@ class _Host:
                 raise Revert()
             chunk = self.calldata[a2:a2 + a3]
             self._pay(len(chunk), GAS_PER_BYTE_CALLDATA)
-            dvm.write_mem(a1, chunk)
+            self._write(a1, chunk)
             return (None, len(chunk))
         if a0 == SYS_BLAKE3:
             if a2 > MAX_HASH_BYTES:
                 raise Revert()
             self._pay(a2, GAS_PER_BYTE_BLAKE3)
-            digest = _blake3(dvm.read_mem(a1, a2))
+            digest = _blake3(self._read(a1, a2))
             return (digest, 0)
         if a0 == SYS_SIGVERIFY:
             if a3 > MAX_SIG_MESSAGE_BYTES:
                 raise Revert()
-            self._pay(a3, GAS_PER_BYTE_SIGVERIFY)
-            blob = dvm.read_mem(a1, 96)
-            message = dvm.read_mem(a2, a3)
+            # A verify costs the same as hashing a large buffer, so it needs
+            # a base price floor in addition to the per-byte message price.
+            self._pay(a3, GAS_PER_BYTE_SIGVERIFY, SIGVERIFY_BASE_GAS)
+            blob = self._read(a1, 96)
+            message = self._read(a2, a3)
             ok = identity.verify(blob[:32], message, blob[32:])
             return (None, 1 if ok else 0)
         if a0 == SYS_RETURN:

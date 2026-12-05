@@ -21,7 +21,7 @@ import p2p
 log = logging.getLogger("dochacoin.node")
 
 SYNC_GATE_TIMEOUT = 30.0
-DEFAULT_GAS = 100_000
+DEFAULT_GAS = 200_000
 
 
 class NodeController:

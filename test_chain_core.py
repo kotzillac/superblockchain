@@ -266,7 +266,7 @@ class TestContracts(unittest.TestCase):
             sc.ecall(),
             sc.halt(),
         )
-        r = sc.execute_contract(code, b"" * 20, b""" * 20, reader=lambda k: 0)
+        r = sc.execute_contract(code, b"" * 20, b"\x22" * 20, reader=lambda k: 0)
         self.assertFalse(r.success)
         self.assertEqual(r.writes, {})
 
@@ -281,9 +281,51 @@ class TestContracts(unittest.TestCase):
             sc.jal(sc.ZERO, -16),            # back to the first instruction
             sc.halt(),
         )
-        r = sc.execute_contract(loop, b"" * 20, b""" * 20,
+        r = sc.execute_contract(loop, b"" * 20, b"\x22" * 20,
                                 gas=20_000, reader=lambda k: 0)
         self.assertFalse(r.success)
+
+    def test_sigverify_has_base_cost(self):
+        # Even an empty-message verify costs gas; too little gas -> revert,
+        # not a free signature check.
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_SIGVERIFY),
+            sc.addi(sc.A1, sc.ZERO, 0x10),
+            sc.addi(sc.A2, sc.ZERO, 0x10),
+            sc.addi(sc.A3, sc.ZERO, 0),
+            sc.ecall(),
+            sc.halt(),
+        )
+        r = sc.execute_contract(code, b"" * 20, b"\x22" * 20, gas=50,
+                                reader=lambda k: 0)
+        self.assertFalse(r.success)
+        with_budget = sc.execute_contract(code, b"" * 20, b"\x22" * 20,
+                                          gas=sc.SIGVERIFY_BASE_GAS + 100,
+                                          reader=lambda k: 0)
+        self.assertTrue(with_budget.success)
+
+    def test_node_side_memory_error_is_not_swallowed(self):
+        # Only pointer faults become reverts; a real allocation failure must
+        # surface instead of being mistaken for a contract fault.
+        original = sc._blake3
+
+        def boom(_data):
+            raise MemoryError("host out of memory")
+
+        sc._blake3 = boom
+        try:
+            code = sc.assemble(
+                sc.addi(sc.A0, sc.ZERO, sc.SYS_BLAKE3),
+                sc.addi(sc.A1, sc.ZERO, 0x100),
+                sc.addi(sc.A2, sc.ZERO, 4),
+                sc.ecall(),
+                sc.halt(),
+            )
+            with self.assertRaises(MemoryError):
+                sc.execute_contract(code, b"" * 20, b"\x22" * 20,
+                                    reader=lambda k: 0)
+        finally:
+            sc._blake3 = original
 
     def test_memory_helpers_only_inside_syscall(self):
         import dvm
