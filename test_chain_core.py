@@ -410,6 +410,10 @@ class TestChain(unittest.TestCase):
         self.assertEqual(db.get_height(), 2)
         self.assertEqual(len(chain.mempool), 0)
 
+    def test_schema_is_three(self):
+        self.assertEqual(chain.SCHEMA, 3)
+        self.assertEqual(chain.MAX_TX_SIZE, 132 * 1024)
+
     def test_result_fields_roundtrip(self):
         tx = self.signed_tx(b"\x05" * 20, 0, kind=2, gas=1000, data=b"\x01")
         tx = tx.with_result(1, 400, b"\x00\x00\x00\x00\x00\x00\x00\x07")
