@@ -360,12 +360,12 @@ def mine_block(block: Block) -> Block:
 
 
 def balance_key(address: bytes) -> bytes:
-    """Storage key under which an address balance lives."""
-    return bytes(address).ljust(32, b"\x00")[:32]
+    """Database key under which an address balance lives."""
+    return db.balance_db_key(address)
 
 
 def balance_of(address: bytes) -> int:
-    return db.readbc(balance_key(address))
+    return db.read_balance(address)
 
 
 UINT64_MAX = (1 << 64) - 1
@@ -428,7 +428,7 @@ def _execute_block(block: Block) -> tuple[dict, dict, dict] | None:
     nonces: dict[bytes, int] = {}
 
     def reader(key: bytes) -> int:
-        return storage.get(key, db.readbc(key))
+        return storage.get(key, db.read_raw(key))
 
     def nonce_of(address: bytes) -> int:
         return nonces.get(address, db.read_nonce(address))
@@ -464,8 +464,8 @@ def _execute_block(block: Block) -> tuple[dict, dict, dict] | None:
         else:  # plain transfer
             sender_key = balance_key(tx.sender)
             receiver_key = balance_key(tx.receiver)
-            sender_bal = storage.get(sender_key, db.readbc(sender_key))
-            receiver_bal = storage.get(receiver_key, db.readbc(receiver_key))
+            sender_bal = storage.get(sender_key, db.read_raw(sender_key))
+            receiver_bal = storage.get(receiver_key, db.read_raw(receiver_key))
             storage[sender_key] = sender_bal - tx.amount
             storage[receiver_key] = receiver_bal + tx.amount
     return storage, code, nonces
@@ -663,7 +663,7 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
 
     def bal(address: bytes) -> int:
         key = balance_key(address)
-        return balances.get(key, db.readbc(key))
+        return balances.get(key, db.read_raw(key))
 
     for tx in mempool:
         if len(selected) >= limit:

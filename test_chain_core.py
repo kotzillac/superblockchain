@@ -57,7 +57,7 @@ class TestDB(unittest.TestCase):
         self.assertEqual(db.read_code(b"\x01" * 20), b"code")
 
     def test_commit_block_atomic(self):
-        db.commit_block(0, b"genesis", b"\xaa" * 32, {b"k": 7})
+        db.commit_block(0, b"genesis", b"\xaa" * 32, {db._storage_key(b"k"): 7})
         self.assertEqual(db.get_height(), 0)
         self.assertEqual(db.get_tip_hash(), b"\xaa" * 32)
         self.assertEqual(db.readbc(b"k"), 7)
@@ -66,6 +66,21 @@ class TestDB(unittest.TestCase):
     def test_many(self):
         db.writebc_many({b"a": 1, b"b": 2})
         self.assertEqual(db.readbc_many([b"a", b"b", b"c"]), {b"a": 1, b"b": 2, b"c": 0})
+
+    def test_storage_and_balance_are_separate(self):
+        addr = b"\x01" * 20
+        db.write_balance(addr, 500)
+        self.assertEqual(db.read_balance(addr), 500)
+        self.assertEqual(db.read_storage(addr, 0), 0)
+        db._open().put(db.storage_db_key(addr, 0), (7).to_bytes(32, "big"))
+        self.assertEqual(db.read_storage(addr, 0), 7)
+        self.assertEqual(db.read_balance(addr), 500)
+
+    def test_storage_key_layout(self):
+        addr = b"\x02" * 20
+        self.assertEqual(db.storage_db_key(addr, 1),
+                         b"storage:" + addr + (1).to_bytes(32, "big"))
+        self.assertEqual(db.balance_db_key(addr), b"balance:" + addr)
 
 
 class TestMerkle(unittest.TestCase):
@@ -401,7 +416,7 @@ class TestChain(unittest.TestCase):
         self.assertTrue(chain.add_transaction(call))
         self.assertIsNotNone(chain.mine_once(miner=self.w.address))
         key = sc.storage_key(address, 0)
-        self.assertEqual(db.readbc(key), 1)
+        self.assertEqual(db.read_raw(key), 1)
 
 
 if __name__ == "__main__":
