@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import blake3
 
@@ -38,6 +38,7 @@ BLOCK_REWARD = 50
 GENESIS_TIMESTAMP = 1735689600  # 2025-01-01T00:00:00Z, fixed so every node agrees
 GENESIS_MINER = b"\x00" * 20
 MAX_TX_SIZE = 128 * 1024
+MAX_RETURN_DATA = 8            # one 256-bit RETURN value fits in 8 bytes
 MAX_BLOCK_SIZE = 4 * 1024 * 1024
 MAX_TX_GAS = 10_000_000        # per transaction; dvm treats gas as the only bound
 MAX_BLOCK_GAS = 50_000_000     # per block, sum over transactions
@@ -71,6 +72,12 @@ class Transaction:
     nonce: int = 0
     pubkey: bytes = b""
     signature: bytes = b""
+    # Execution result, written into the block after the call runs.  Not
+    # covered by the signature (the sender signs before execution) and not
+    # part of hash(); every node re-executes and compares instead.
+    status: int = 0          # 0 = success, 1 = revert / out of gas
+    gas_left: int = 0
+    return_data: bytes = b""
 
     def unsigned_serialize(self) -> bytes:
         """Bytes covered by the signature (everything before pubkey/signature)."""
@@ -88,7 +95,26 @@ class Transaction:
         )
 
     def serialize(self) -> bytes:
-        return self.unsigned_serialize() + bytes(self.pubkey) + bytes(self.signature)
+        return (
+            self.unsigned_serialize()
+            + bytes(self.pubkey)
+            + bytes(self.signature)
+            + bytes([self.status & 0xFF])
+            + int(self.gas_left).to_bytes(8, "big")
+            + len(self.return_data).to_bytes(4, "big")
+            + bytes(self.return_data)
+        )
+
+    def with_result(self, status: int, gas_left: int,
+                    return_data: bytes) -> Transaction:
+        """Copy carrying an execution result (see ``status``)."""
+        return replace(self, status=int(status), gas_left=int(gas_left),
+                       return_data=bytes(return_data))
+
+    def result_matches(self, status: int, gas_left: int,
+                       return_data: bytes) -> bool:
+        return (self.status, self.gas_left, self.return_data) == (
+            int(status), int(gas_left), bytes(return_data))
 
     def signed(self, wallet) -> Transaction:
         """Return a copy of this transaction signed by ``wallet``."""
@@ -100,7 +126,6 @@ class Transaction:
         )
         tx.signature = wallet.sign(TX_SIGNING_PREFIX + tx.unsigned_serialize())
         return tx
-
     def verify(self) -> bool:
         """True when pubkey matches sender and the signature is valid."""
         if len(self.sender) != 20 or len(self.receiver) != 20:
@@ -139,13 +164,27 @@ class Transaction:
             raise ValueError("transaction truncated")
         pubkey = raw[off:off + 32]
         signature = raw[off + 32:off + 96]
+        off += 96
         if len(pubkey) != 32 or len(signature) != 64:
             raise ValueError("unsigned transaction")
+        if off + 13 > len(raw):
+            raise ValueError("transaction truncated")
+        status = raw[off]
+        off += 1
+        gas_left = int.from_bytes(raw[off:off + 8], "big")
+        off += 8
+        result_len = int.from_bytes(raw[off:off + 4], "big")
+        off += 4
+        result = raw[off:off + result_len]
+        if len(result) != result_len:
+            raise ValueError("transaction truncated")
         return cls(sender, receiver, amount, info, kind, gas, data, nonce,
-                   pubkey, signature)
+                   pubkey, signature, status, gas_left, result)
 
     def hash(self) -> bytes:
-        return BLAKE3(self.serialize())
+        """Identity of the transaction; result fields are not part of it."""
+        return BLAKE3(self.unsigned_serialize() + bytes(self.pubkey)
+                      + bytes(self.signature))
 
     def to_dict(self) -> dict:
         return {
@@ -159,6 +198,9 @@ class Transaction:
             "data": self.data.hex(),
             "pubkey": self.pubkey.hex(),
             "signature": self.signature.hex(),
+            "status": self.status,
+            "gas_left": self.gas_left,
+            "return_data": self.return_data.hex(),
         }
 
     @classmethod
@@ -174,6 +216,9 @@ class Transaction:
             nonce=int(d.get("nonce", 0)),
             pubkey=bytes.fromhex(d.get("pubkey", "")),
             signature=bytes.fromhex(d.get("signature", "")),
+            status=int(d.get("status", 0)),
+            gas_left=int(d.get("gas_left", 0)),
+            return_data=bytes.fromhex(d.get("return_data", "")),
         )
 
 
@@ -379,6 +424,9 @@ def tx_ranges_ok(tx: Transaction) -> bool:
         and 0 <= tx.nonce <= UINT64_MAX
         and -(1 << 255) <= tx.amount <= UINT256_MAX
         and 0 <= tx.kind <= 0xFF
+        and 0 <= tx.status <= 0xFF
+        and 0 <= tx.gas_left <= UINT64_MAX
+        and len(tx.return_data) <= MAX_RETURN_DATA
     )
 
 
@@ -403,6 +451,11 @@ def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
         return False
     if tx.kind == 2 and tx.gas <= 0:
         return False          # a contract call must declare its gas
+    if tx.kind == 2:
+        if tx.gas_left > tx.gas:
+            return False
+    elif tx.status != 0 or tx.gas_left != tx.gas or tx.return_data:
+        return False          # only a contract call carries a result
     if tx.nonce != expected_nonce:
         return False
     if not tx.verify():

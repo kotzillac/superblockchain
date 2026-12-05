@@ -349,6 +349,27 @@ class TestContracts(unittest.TestCase):
         with self.assertRaises(MemoryError):
             dvm.write_mem(0, b"x")
 
+    def test_contract_cannot_touch_balances(self):
+        # The host only ever builds storage:<addr><key>; a contract's writes
+        # must land under its own address and never under balance:<addr>.
+        store = {}
+        addr, caller = b"\x11" * 20, b"\x22" * 20
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_SSTORE),
+            sc.addi(sc.A1, sc.ZERO, 0),
+            sc.addi(sc.A2, sc.ZERO, 9),
+            sc.ecall(),
+            sc.halt(),
+        )
+        r = sc.execute_contract(code, addr, caller, reader=lambda k: store.get(k, 0))
+        self.assertTrue(r.success)
+        self.assertEqual(list(r.writes), [db.storage_db_key(addr, 0)])
+        self.assertFalse(any(k.startswith(b"balance:") for k in r.writes))
+
+    def test_storage_key_is_direct(self):
+        self.assertEqual(sc.storage_key(b"\x33" * 20, 5),
+                         db.storage_db_key(b"\x33" * 20, 5))
+
     def test_out_of_gas(self):
         r = sc.execute_contract(
             counter_code(), b"\x11" * 20, b"\x22" * 20, gas=1, reader=lambda k: 0
@@ -388,6 +409,26 @@ class TestChain(unittest.TestCase):
         self.assertEqual(block.height, 2)
         self.assertEqual(db.get_height(), 2)
         self.assertEqual(len(chain.mempool), 0)
+
+    def test_result_fields_roundtrip(self):
+        tx = self.signed_tx(b"\x05" * 20, 0, kind=2, gas=1000, data=b"\x01")
+        tx = tx.with_result(1, 400, b"\x00\x00\x00\x00\x00\x00\x00\x07")
+        back = chain.Transaction.deserialize(tx.serialize())
+        self.assertEqual((back.status, back.gas_left, back.return_data),
+                         (1, 400, b"\x00\x00\x00\x00\x00\x00\x00\x07"))
+
+    def test_result_is_not_signed_and_hash_is_stable(self):
+        tx = self.signed_tx(b"\x05" * 20, 0, kind=2, gas=1000, data=b"\x01")
+        before = tx.hash()
+        tx = tx.with_result(1, 400, b"\x07")
+        self.assertTrue(tx.verify())
+        self.assertEqual(tx.hash(), before)
+
+    def test_truncated_result_is_rejected(self):
+        tx = self.signed_tx(b"\x05" * 20, 0, kind=2, gas=1000, data=b"\x01")
+        raw = tx.serialize()
+        with self.assertRaises(ValueError):
+            chain.Transaction.deserialize(raw[:-3])
 
     def test_tx_block_roundtrip(self):
         tx = self.signed_tx(b"\x02" * 20, 100, additional_info=b"info", kind=2, gas=5000)

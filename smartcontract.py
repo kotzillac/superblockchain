@@ -83,8 +83,12 @@ def _blake3(data: bytes) -> bytes:
 
 
 def storage_key(address: bytes, key: int) -> bytes:
-    """Namespaced storage key for ``key`` of the contract at ``address``."""
-    return _blake3(bytes(address) + (key & MASK256).to_bytes(32, "big"))
+    """On-chain slot for ``key`` of the contract at ``address``.
+
+    The address is part of the key, so a contract can only ever address its
+    own storage; balances live under an entirely different prefix.
+    """
+    return db.storage_db_key(address, key & MASK256)
 
 
 def contract_address(code: bytes) -> bytes:
@@ -219,12 +223,12 @@ def execute_contract(code: bytes, address: bytes, caller: bytes,
     ``calldata`` is the raw byte payload of the call (``tx.data`` for a
     ``kind=2`` transaction).  ``reader`` maps a namespaced storage key
     (bytes) to its current 256-bit value; by default it reads from
-    RocksDB via ``db.readbc``.  On success the returned ``writes`` dict
+    RocksDB via ``db.read_raw``.  On success the returned ``writes`` dict
     holds the storage changes to persist; on revert/out-of-gas it is empty.
     A syscall RETURN finishes the call successfully with ``return_data``.
     """
     if reader is None:
-        reader = db.readbc
+        reader = db.read_raw
     overlay: dict = {}
     host = _Host(address, caller, bytes(calldata), overlay, reader)
     try:
