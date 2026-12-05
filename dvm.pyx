@@ -26,6 +26,24 @@ def gas_left() -> int:
     """Gas remaining at the last executed instruction (host-side only)."""
     return _CURRENT_GAS
 
+
+def charge_gas(amount: int) -> bint:
+    """Charge ``amount`` gas for host-side work inside a system call.
+
+    Returns ``False`` when the call cannot afford it; the handler must then
+    abort the call (a revert), which makes the failure deterministic and
+    identical on every node.  The interpreter picks up the new balance
+    after the system call returns.
+    """
+    global _CURRENT_GAS
+    if amount < 0:
+        return False
+    if _CURRENT_GAS < amount:
+        _CURRENT_GAS = 0
+        return False
+    _CURRENT_GAS -= amount
+    return True
+
 # ---------------------------------------------------------------------------
 # Bit helpers
 # ---------------------------------------------------------------------------
@@ -379,6 +397,7 @@ def execute(code: bytes, gas: int, systemcall: Callable[[int, int, int, int, int
                     out_buf, resu = systemcall(*call_args)
                 finally:
                     _CURRENT_MEMORY = NULL
+                gas = _CURRENT_GAS
                 if out_buf is not None:
                     response = out_buf if isinstance(out_buf, bytes) else bytes(out_buf)
                     copy_len = <uint32_t>len(response)

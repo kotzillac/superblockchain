@@ -63,6 +63,16 @@ MASK256 = (1 << 256) - 1
 MASK160 = (1 << 160) - 1
 RETURN_DATA_SIZE = 8  # bytes kept from a syscall RETURN value
 
+# Host-side work is paid for, so a contract cannot loop cheap instructions
+# that make the node do expensive work for free.  Prices are per byte.
+GAS_PER_BYTE_BLAKE3 = 3
+GAS_PER_BYTE_SIGVERIFY = 20
+GAS_PER_BYTE_CALLDATA = 1
+# Upper bound for a single BLAKE3 / SIGVERIFY message, so one call cannot
+# force a multi-megabyte host allocation regardless of the gas balance.
+MAX_HASH_BYTES = 1 << 20
+MAX_SIG_MESSAGE_BYTES = 1 << 16
+
 
 def _blake3(data: bytes) -> bytes:
     return blake3.blake3(data).digest()
@@ -122,6 +132,15 @@ class _Host:
             self.return_data = (ret.value & 0xFFFFFFFF).to_bytes(8, "big")
             self.returned = True
             raise Revert() from None
+        except MemoryError:
+            # A bad pointer is a contract fault, never a node crash.
+            raise Revert() from None
+
+    @staticmethod
+    def _pay(bytes_charged: int, price: int) -> None:
+        """Charge gas for host work; revert when the call cannot afford it."""
+        if not dvm.charge_gas(bytes_charged * price):
+            raise Revert()
 
     def _dispatch(self, a0: int, a1: int, a2: int, a3: int,
                   a4: int) -> tuple[bytes | None, int]:
@@ -144,13 +163,22 @@ class _Host:
         if a0 == SYS_CALLDATALENGTH:
             return (None, len(self.calldata))
         if a0 == SYS_CALLDATAREAD:
+            if a3 > MAX_HASH_BYTES:
+                raise Revert()
             chunk = self.calldata[a2:a2 + a3]
+            self._pay(len(chunk), GAS_PER_BYTE_CALLDATA)
             dvm.write_mem(a1, chunk)
             return (None, len(chunk))
         if a0 == SYS_BLAKE3:
+            if a2 > MAX_HASH_BYTES:
+                raise Revert()
+            self._pay(a2, GAS_PER_BYTE_BLAKE3)
             digest = _blake3(dvm.read_mem(a1, a2))
             return (digest, 0)
         if a0 == SYS_SIGVERIFY:
+            if a3 > MAX_SIG_MESSAGE_BYTES:
+                raise Revert()
+            self._pay(a3, GAS_PER_BYTE_SIGVERIFY)
             blob = dvm.read_mem(a1, 96)
             message = dvm.read_mem(a2, a3)
             ok = identity.verify(blob[:32], message, blob[32:])

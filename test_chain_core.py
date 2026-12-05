@@ -256,6 +256,35 @@ class TestContracts(unittest.TestCase):
         self.assertTrue(r.success)
         self.assertEqual(r.result, 0)
 
+    def test_bad_pointer_is_a_contract_fault_not_a_crash(self):
+        # A nonzero, out-of-range pointer must fail the call deterministically.
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_BLAKE3),
+            sc.addi(sc.A1, sc.ZERO, 0),      # address 0 is valid; use huge one
+            sc.lui(sc.A1, 0x7FF00),          # ~2 GiB, outside 4 MiB VM memory
+            sc.addi(sc.A2, sc.ZERO, 16),
+            sc.ecall(),
+            sc.halt(),
+        )
+        r = sc.execute_contract(code, b"" * 20, b""" * 20, reader=lambda k: 0)
+        self.assertFalse(r.success)
+        self.assertEqual(r.writes, {})
+
+    def test_host_work_is_metered(self):
+        # A contract that hashes a megabyte repeatedly must run out of gas,
+        # not make the node do unbounded free work.
+        loop = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_BLAKE3),
+            sc.addi(sc.A1, sc.ZERO, 0x1000),
+            sc.addi(sc.A2, sc.ZERO, 4096),
+            sc.ecall(),
+            sc.jal(sc.ZERO, -16),            # back to the first instruction
+            sc.halt(),
+        )
+        r = sc.execute_contract(loop, b"" * 20, b""" * 20,
+                                gas=20_000, reader=lambda k: 0)
+        self.assertFalse(r.success)
+
     def test_memory_helpers_only_inside_syscall(self):
         import dvm
         with self.assertRaises(MemoryError):
