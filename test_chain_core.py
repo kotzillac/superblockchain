@@ -110,15 +110,158 @@ class TestContracts(unittest.TestCase):
         self.assertFalse(r.success)
         self.assertEqual(r.writes, {})
 
-    def test_getarg(self):
+    def test_getarg_removed(self):
+        # Syscall 5 (GETARG) no longer exists: it behaves as an unknown call.
         code = sc.assemble(
-            sc.addi(sc.A0, sc.ZERO, sc.SYS_GETARG),
+            sc.addi(sc.A0, sc.ZERO, 5),
             sc.addi(sc.A1, sc.ZERO, 0),
             sc.ecall(),
             sc.halt(),
         )
-        r = sc.execute_contract(code, b"\x11" * 20, b"\x22" * 20, args=[777], reader=lambda k: 0)
-        self.assertEqual(r.result, 777)
+        r = sc.execute_contract(code, b"\x11" * 20, b"\x22" * 20, reader=lambda k: 0)
+        self.assertTrue(r.success)
+        self.assertEqual(r.result, 0)
+
+    def test_calldatalength_and_read(self):
+        # Store calldata length into storage[0]; copy call data to 0x100.
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_CALLDATALENGTH),
+            sc.ecall(),
+            sc.addi(sc.S1, sc.A0, 0),                       # s1 = length
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_CALLDATAREAD),
+            sc.addi(sc.A1, sc.ZERO, 0x100),
+            sc.addi(sc.A2, sc.ZERO, 0),                     # offset
+            sc.addi(sc.A3, sc.ZERO, 0x10),                  # max bytes
+            sc.ecall(),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_CALLDATALENGTH),
+            sc.ecall(),
+            sc.halt(),
+        )
+        payload = b"hello world!!"
+        r = sc.execute_contract(code, b"\x11" * 20, b"\x22" * 20,
+                                calldata=payload, reader=lambda k: 0)
+        self.assertTrue(r.success)
+        self.assertEqual(r.result, len(payload))
+
+    def test_return_gives_success_and_return_data(self):
+        code = sc.assemble(
+            sc.lui(sc.A1, 0x12345),          # a1 = 0x12345000
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
+            sc.ecall(),
+            sc.halt(),                       # must never be reached
+        )
+        r = sc.execute_contract(code, b"\x11" * 20, b"\x22" * 20, reader=lambda k: 0)
+        self.assertTrue(r.success)
+        self.assertEqual(r.return_data, (0x12345000).to_bytes(8, "big"))
+
+    def test_return_keeps_storage_writes(self):
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_SSTORE),
+            sc.addi(sc.A1, sc.ZERO, 1),
+            sc.addi(sc.A2, sc.ZERO, 42),
+            sc.ecall(),
+            sc.addi(sc.A1, sc.ZERO, 7),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
+            sc.ecall(),
+            sc.halt(),
+        )
+        r = sc.execute_contract(code, b"\x11" * 20, b"\x22" * 20, reader=lambda k: 0)
+        self.assertTrue(r.success)
+        self.assertEqual(len(r.writes), 1)
+        self.assertEqual(r.return_data, (7).to_bytes(8, "big"))
+
+    def test_blake3_syscall(self):
+        import blake3
+        # Copy calldata to 0x200, then BLAKE3(0x200, len) into the buffer at 0x80.
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_CALLDATAREAD),
+            sc.addi(sc.A1, sc.ZERO, 0x200),
+            sc.addi(sc.A2, sc.ZERO, 0),
+            sc.addi(sc.A3, sc.ZERO, 0x40),
+            sc.ecall(),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_BLAKE3),
+            sc.addi(sc.A1, sc.ZERO, 0x200),
+            sc.addi(sc.A2, sc.ZERO, 3),
+            sc.addi(sc.A6, sc.ZERO, 0x80),
+            sc.ecall(),
+            # Return the second 32-bit word of the digest so the test can check it.
+            sc.addi(sc.A1, sc.ZERO, 0x80),
+            sc.lw(sc.A1, sc.A1, 0),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
+            sc.ecall(),
+            sc.halt(),
+        )
+        r = sc.execute_contract(code, b"\x11" * 20, b"\x22" * 20,
+                                calldata=b"abcdef", reader=lambda k: 0)
+        self.assertTrue(r.success)
+        digest = blake3.blake3(b"abc").digest()
+        expected = int.from_bytes(digest[:4], "little")
+        self.assertEqual(int.from_bytes(r.return_data, "big"), expected)
+
+    def test_sigverify(self):
+        wallet = identity.Wallet.generate()
+        message = b"attest"
+        signature = wallet.sign(message)
+        pubkey = wallet.public_key
+        # Build memory blobs via two CALLDATAREAD calls: pubkey||sig at 0x100,
+        # message at 0x200, then SIGVERIFY(0x100, 0x200, len).
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_CALLDATAREAD),
+            sc.addi(sc.A1, sc.ZERO, 0x100),
+            sc.addi(sc.A2, sc.ZERO, 0),
+            sc.addi(sc.A3, sc.ZERO, 0x60),
+            sc.ecall(),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_CALLDATAREAD),
+            sc.addi(sc.A1, sc.ZERO, 0x200),
+            sc.addi(sc.A2, sc.ZERO, 0x60),
+            sc.addi(sc.A3, sc.ZERO, 0x10),
+            sc.ecall(),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_SIGVERIFY),
+            sc.addi(sc.A1, sc.ZERO, 0x100),
+            sc.addi(sc.A2, sc.ZERO, 0x200),
+            sc.addi(sc.A3, sc.ZERO, len(message)),
+            sc.ecall(),
+            sc.halt(),
+        )
+        blob = pubkey + signature + message
+        r = sc.execute_contract(code, b"\x11" * 20, b"\x22" * 20,
+                                calldata=blob, reader=lambda k: 0)
+        self.assertTrue(r.success)
+        self.assertEqual(r.result, 1,
+                         "valid ed25519 signature must verify")
+
+    def test_sigverify_rejects_forgery(self):
+        wallet = identity.Wallet.generate()
+        blob = wallet.public_key + b"\x00" * 64 + b"msg"
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_CALLDATAREAD),
+            sc.addi(sc.A1, sc.ZERO, 0x100),
+            sc.addi(sc.A2, sc.ZERO, 0),
+            sc.addi(sc.A3, sc.ZERO, 0x60),
+            sc.ecall(),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_CALLDATAREAD),
+            sc.addi(sc.A1, sc.ZERO, 0x200),
+            sc.addi(sc.A2, sc.ZERO, 0x60),
+            sc.addi(sc.A3, sc.ZERO, 0x10),
+            sc.ecall(),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_SIGVERIFY),
+            sc.addi(sc.A1, sc.ZERO, 0x100),
+            sc.addi(sc.A2, sc.ZERO, 0x200),
+            sc.addi(sc.A3, sc.ZERO, 3),
+            sc.ecall(),
+            sc.halt(),
+        )
+        r = sc.execute_contract(code, b"\x11" * 20, b"\x22" * 20,
+                                calldata=blob, reader=lambda k: 0)
+        self.assertTrue(r.success)
+        self.assertEqual(r.result, 0)
+
+    def test_memory_helpers_only_inside_syscall(self):
+        import dvm
+        with self.assertRaises(MemoryError):
+            dvm.read_mem(0, 1)
+        with self.assertRaises(MemoryError):
+            dvm.write_mem(0, b"x")
 
     def test_out_of_gas(self):
         r = sc.execute_contract(

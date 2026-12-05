@@ -455,12 +455,8 @@ def _execute_block(block: Block) -> tuple[dict, dict, dict] | None:
             bytecode = code.get(tx.receiver, db.read_code(tx.receiver))
             if bytecode is None:
                 continue
-            args = [
-                int.from_bytes(tx.data[i:i + 32], "big")
-                for i in range(0, len(tx.data) - 31, 32)
-            ]
             result = smartcontract.execute_contract(
-                bytecode, tx.receiver, tx.sender, args,
+                bytecode, tx.receiver, tx.sender, bytes(tx.data),
                 min(tx.gas, MAX_TX_GAS), reader,
             )
             if result.success:

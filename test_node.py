@@ -123,7 +123,7 @@ class TestController(unittest.TestCase):
         addr = c.deploy("00" * 4)
         self.assertEqual(len(addr), 40)       # 20-byte hex
         self.assertEqual(len(c.stats()["mempool_txs"]), 1)
-        c.call(addr, [1, 2], gas=50_000)
+        c.call(addr, b"", gas=50_000)
         self.assertEqual(len(c.stats()["mempool_txs"]), 2)
 
 

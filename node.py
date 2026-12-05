@@ -132,14 +132,15 @@ class NodeController:
         import smartcontract
         return smartcontract.contract_address(bytecode).hex()
 
-    def call(self, address_hex: str, args: list[int], gas: int = DEFAULT_GAS) -> str:
+    def call(self, address_hex: str, calldata: bytes = b"",
+             gas: int = DEFAULT_GAS) -> str:
         try:
             address = bytes.fromhex(address_hex)
         except ValueError as exc:
             raise ValueError("address must be hex") from exc
-        payload = b"".join(int(a).to_bytes(32, "big") for a in args)
         return self._submit(chain.Transaction(
-            self._wallet.address, address, 0, kind=2, gas=gas, data=payload,
+            self._wallet.address, address, 0, kind=2, gas=gas,
+            data=bytes(calldata),
             nonce=chain.next_nonce(self._wallet.address),
             pubkey=self._wallet.public_key,
         ))
