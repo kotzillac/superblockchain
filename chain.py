@@ -587,10 +587,17 @@ def _validate_header(block: Block, prev_block: Block | None) -> bool:
 
 
 def validate_block(block: Block, prev_block: Block | None) -> bool:
-    """Header + transaction rules. Executes the block once (discarded)."""
+    """Header + transaction rules. Executes the block once (discarded).
+
+    Checks the same result fields that ``add_block`` does, so "valid" and
+    "accepted" never diverge.
+    """
     if not _validate_header(block, prev_block):
         return False
-    return _execute_block(block) is not None
+    applied = _execute_block(block)
+    if applied is None:
+        return False
+    return _results_match(block, applied[3])
 
 
 # ---------------------------------------------------------------------------

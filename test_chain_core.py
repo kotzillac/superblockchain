@@ -527,6 +527,44 @@ class TestChain(unittest.TestCase):
         chain.mine_block(bad)
         self.assertFalse(chain.add_block(bad))
 
+    def test_validate_block_rejects_tampered_result(self):
+        # validate_block is the "is this valid" gate; it must agree with
+        # add_block and reject a forged result even when called alone.
+        chain.loadblockchain()
+        chain.create_genesis()
+        self.fund()
+        code = sc.assemble(
+            sc.addi(sc.A1, sc.ZERO, 7),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
+            sc.ecall(),
+            sc.halt(),
+        )
+        address = sc.contract_address(code)
+        chain.add_transaction(self.signed_tx(b"\x00" * 20, 0, kind=1, data=code))
+        chain.mine_once(miner=self.w.address)
+        call = self.signed_tx(address, 0, kind=2, gas=100_000)
+        prev = chain.blockchain[-1]
+        candidate = chain.Block(
+            transactions=[call],
+            previous_hash=prev.hash(),
+            target=chain.compute_target(prev.height + 1, prev),
+            timestamp=prev.timestamp + 1,
+            height=prev.height + 1,
+            miner=self.w.address,
+        )
+        applied = chain._execute_block(candidate)
+        forged = call.with_result(0, applied[3][0][1], (99).to_bytes(8, "big"))
+        bad = chain.Block(
+            transactions=[forged],
+            previous_hash=prev.hash(),
+            target=candidate.target,
+            timestamp=prev.timestamp + 1,
+            height=prev.height + 1,
+            miner=self.w.address,
+        )
+        chain.mine_block(bad)
+        self.assertFalse(chain.validate_block(bad, prev))
+
     def test_tx_block_roundtrip(self):
         tx = self.signed_tx(b"\x02" * 20, 100, additional_info=b"info", kind=2, gas=5000)
         tx2 = chain.Transaction.deserialize(tx.serialize())
@@ -539,6 +577,23 @@ class TestChain(unittest.TestCase):
         self.assertEqual(len(block2.transactions), 1)
         self.assertEqual(block2.transactions[0].hash(), tx.hash())
         self.assertEqual(block2.miner, self.w.address)
+
+    def test_call_contract_persists_store_under_contract_slot(self):
+        # call_contract is the public non-block path; its writes must land
+        # in the real slot, not in a double-prefixed shadow key.
+        db.close()
+        db.DB_PATH = tempfile.mkdtemp(prefix="dochacoin-call-")
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_SSTORE),
+            sc.addi(sc.A1, sc.ZERO, 3),
+            sc.addi(sc.A2, sc.ZERO, 11),
+            sc.ecall(),
+            sc.halt(),
+        )
+        address = sc.deploy_contract(code, b"\x22" * 20)
+        result = sc.call_contract(address, b"\x22" * 20)
+        self.assertTrue(result.success)
+        self.assertEqual(db.read_storage(address, 3), 11)
 
     def test_contract_deploy_and_call_in_block(self):
         chain.loadblockchain()

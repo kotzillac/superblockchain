@@ -38,6 +38,7 @@ call succeeds; a revert or out-of-gas discards them.
 from __future__ import annotations
 
 import struct
+import threading
 from dataclasses import dataclass, field
 
 import blake3
@@ -215,6 +216,14 @@ class _Host:
         return (None, 0)
 
 
+# ``dvm`` keeps the gas balance and the memory pointer of the running call in
+# module-level state (a syscall cannot return the remaining gas as a value
+# without changing the ABI).  Only one execution may be in flight at a time;
+# today the GIL makes the interpreter atomic, but that is an accident of the
+# implementation, so the invariant is enforced here.
+_EXECUTION_LOCK = threading.RLock()
+
+
 def execute_contract(code: bytes, address: bytes, caller: bytes,
                      calldata: bytes = b"", gas: int = DEFAULT_GAS,
                      reader=None) -> CallResult:
@@ -231,13 +240,14 @@ def execute_contract(code: bytes, address: bytes, caller: bytes,
         reader = db.read_raw
     overlay: dict = {}
     host = _Host(address, caller, bytes(calldata), overlay, reader)
-    try:
-        result, gas_left = dvm.execute(bytes(code), gas, host)
-    except Revert:
-        if host.returned:
-            return CallResult(True, None, gas - dvm.gas_left(), dict(overlay),
-                              host.return_data[:RETURN_DATA_SIZE])
-        return CallResult(False, None, gas, {})
+    with _EXECUTION_LOCK:
+        try:
+            result, gas_left = dvm.execute(bytes(code), gas, host)
+        except Revert:
+            if host.returned:
+                return CallResult(True, None, gas - dvm.gas_left(), dict(overlay),
+                                  host.return_data[:RETURN_DATA_SIZE])
+            return CallResult(False, None, gas, {})
     if result is None:
         return CallResult(False, None, gas - gas_left, {})
     return CallResult(True, result, gas - gas_left, dict(overlay))
@@ -258,7 +268,7 @@ def call_contract(address: bytes, caller: bytes, calldata: bytes = b"",
         return CallResult(False, None, gas, {})
     result = execute_contract(code, address, caller, calldata, gas)
     if result.success and result.writes:
-        db.writebc_many(result.writes)
+        db.write_raw_many(result.writes)
     return result
 
 

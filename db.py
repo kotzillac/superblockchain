@@ -153,6 +153,15 @@ def writebc_many(values: dict) -> None:
         _open().write(batch)
 
 
+def write_raw_many(values: dict) -> None:
+    """Write fully built keys (no prefix added) in one atomic batch."""
+    with _lock:
+        batch = rocksdict.WriteBatch()
+        for key, value in values.items():
+            batch.put(bytes(key), _encode(value))
+        _open().write(batch)
+
+
 def get_tip_hash() -> bytes | None:
     with _lock:
         return _open().get(b"meta:hash")
