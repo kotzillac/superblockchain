@@ -98,7 +98,7 @@ class TestGenesis(unittest.TestCase):
         chain.create_genesis()
         w = wallet()
         block = chain.mine_once(miner=w.address)
-        self.assertEqual(db.readbc(chain.balance_key(w.address)), chain.BLOCK_REWARD)
+        self.assertEqual(db.read_raw(chain.balance_key(w.address)), chain.BLOCK_REWARD)
         self.assertEqual(block.miner, w.address)
 
 
@@ -169,11 +169,11 @@ class TestBlockValidation(unittest.TestCase):
 
     def test_self_transfer_cannot_create_money(self):
         self.assertTrue(chain.add_block(self._block([])))          # reward -> self.w
-        before = db.readbc(chain.balance_key(self.w.address))
+        before = db.read_raw(chain.balance_key(self.w.address))
         tx = chain.Transaction(self.w.address, self.w.address, 1,
                                pubkey=self.w.public_key).signed(self.w)
         if chain.add_block(self._block([tx])):                      # must be rejected
-            after = db.readbc(chain.balance_key(self.w.address))
+            after = db.read_raw(chain.balance_key(self.w.address))
             self.assertLessEqual(after, before)
 
 

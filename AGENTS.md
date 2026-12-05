@@ -60,7 +60,7 @@ python bootstrap.py --port 4001          # bootstrap + rendezvous
 - Транзакция без валидной ed25519-подписи не попадает ни в mempool, ни в блок.
 - `nonce` транзакции равен `chain.next_nonce(sender)`; повторное использование nonce отклоняется.
 - Блок валидируется целиком: подпись, лимиты размера, баланс, nonce. Невалидный блок не применяется частично.
-- Формат транзакции и блока зафиксирован версией схемы (`meta:schema = 2`); менять формат — значит поднимать версию.
+- Формат транзакции и блока зафиксирован версией схемы (`meta:schema = 3`); менять формат — значит поднимать версию.
 - Дедупликацию делает `chain.add_transaction`, а не validator libp2p: validator, вернувший `False`, останавливает пересылку сообщения.
 - Майнинг и любые блокирующие вызовы — только вне event loop (поток `trio` для P2P, поток майнера для PoW); PoW не стартует до синхронизации с сетью.
 - Тест на каждое изменение поведения; тесты запускаются `python -m unittest`.
@@ -68,9 +68,10 @@ python bootstrap.py --port 4001          # bootstrap + rendezvous
 
 ## Формат данных
 
-- Транзакция v2: `sender(20) receiver(20) amount(32) kind(1) gas(8) nonce(8) info_len(4) info data_len(4) data pubkey(32) signature(64)`.
+- Транзакция v3: `sender(20) receiver(20) amount(32) kind(1) gas(8) nonce(8) info_len(4) info data_len(4) data pubkey(32) signature(64) status(1) gas_left(8) ret_len(4) return_data`.
+- Поля `status(1) gas_left(8) return_data` — результат исполнения вызова: их пишет майнер после прогонки контракта, подпись их не покрывает, каждый узел переисполняет и сверяет. `status`: 0 — успех, 1 — revert/out-of-gas.
 - Блок: `previous_hash(32) merkle_root(32) timestamp(8) nonce(8) target(32) height(8) miner(20) tx_count(4) txs`.
-- Ключи RocksDB: `storage:<32>`, `block:<8>`, `code:<20>`, `meta:height`, `meta:hash`, `meta:schema`.
+- Ключи RocksDB: `storage:<20><32>` (слот контракта: адрес + ключ), `balance:<20>` (баланс любого адреса), `block:<8>`, `code:<20>`, `nonce:<20>`, `meta:height`, `meta:hash`, `meta:schema`.
 
 ## Где смотреть дальше
 

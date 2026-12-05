@@ -38,6 +38,7 @@ call succeeds; a revert or out-of-gas discards them.
 from __future__ import annotations
 
 import struct
+import threading
 from dataclasses import dataclass, field
 
 import blake3
@@ -83,8 +84,12 @@ def _blake3(data: bytes) -> bytes:
 
 
 def storage_key(address: bytes, key: int) -> bytes:
-    """Namespaced storage key for ``key`` of the contract at ``address``."""
-    return _blake3(bytes(address) + (key & MASK256).to_bytes(32, "big"))
+    """On-chain slot for ``key`` of the contract at ``address``.
+
+    The address is part of the key, so a contract can only ever address its
+    own storage; balances live under an entirely different prefix.
+    """
+    return db.storage_db_key(address, key & MASK256)
 
 
 def contract_address(code: bytes) -> bytes:
@@ -211,6 +216,14 @@ class _Host:
         return (None, 0)
 
 
+# ``dvm`` keeps the gas balance and the memory pointer of the running call in
+# module-level state (a syscall cannot return the remaining gas as a value
+# without changing the ABI).  Only one execution may be in flight at a time;
+# today the GIL makes the interpreter atomic, but that is an accident of the
+# implementation, so the invariant is enforced here.
+_EXECUTION_LOCK = threading.RLock()
+
+
 def execute_contract(code: bytes, address: bytes, caller: bytes,
                      calldata: bytes = b"", gas: int = DEFAULT_GAS,
                      reader=None) -> CallResult:
@@ -219,21 +232,22 @@ def execute_contract(code: bytes, address: bytes, caller: bytes,
     ``calldata`` is the raw byte payload of the call (``tx.data`` for a
     ``kind=2`` transaction).  ``reader`` maps a namespaced storage key
     (bytes) to its current 256-bit value; by default it reads from
-    RocksDB via ``db.readbc``.  On success the returned ``writes`` dict
+    RocksDB via ``db.read_raw``.  On success the returned ``writes`` dict
     holds the storage changes to persist; on revert/out-of-gas it is empty.
     A syscall RETURN finishes the call successfully with ``return_data``.
     """
     if reader is None:
-        reader = db.readbc
+        reader = db.read_raw
     overlay: dict = {}
     host = _Host(address, caller, bytes(calldata), overlay, reader)
-    try:
-        result, gas_left = dvm.execute(bytes(code), gas, host)
-    except Revert:
-        if host.returned:
-            return CallResult(True, None, gas - dvm.gas_left(), dict(overlay),
-                              host.return_data[:RETURN_DATA_SIZE])
-        return CallResult(False, None, gas, {})
+    with _EXECUTION_LOCK:
+        try:
+            result, gas_left = dvm.execute(bytes(code), gas, host)
+        except Revert:
+            if host.returned:
+                return CallResult(True, None, gas - dvm.gas_left(), dict(overlay),
+                                  host.return_data[:RETURN_DATA_SIZE])
+            return CallResult(False, None, gas, {})
     if result is None:
         return CallResult(False, None, gas - gas_left, {})
     return CallResult(True, result, gas - gas_left, dict(overlay))
@@ -254,7 +268,7 @@ def call_contract(address: bytes, caller: bytes, calldata: bytes = b"",
         return CallResult(False, None, gas, {})
     result = execute_contract(code, address, caller, calldata, gas)
     if result.success and result.writes:
-        db.writebc_many(result.writes)
+        db.write_raw_many(result.writes)
     return result
 
 

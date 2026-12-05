@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import blake3
 
@@ -33,11 +33,12 @@ ZERO_HASH = b"\x00" * 32
 GENESIS_SENDER = b"\x00" * 20
 BLOCK_INTERVAL = 1  # seconds between blocks (target)
 MAX_TXS_PER_BLOCK = 1000
-SCHEMA = 2
+SCHEMA = 3
 BLOCK_REWARD = 50
 GENESIS_TIMESTAMP = 1735689600  # 2025-01-01T00:00:00Z, fixed so every node agrees
 GENESIS_MINER = b"\x00" * 20
-MAX_TX_SIZE = 128 * 1024
+MAX_TX_SIZE = 132 * 1024
+MAX_RETURN_DATA = 8            # one 256-bit RETURN value fits in 8 bytes
 MAX_BLOCK_SIZE = 4 * 1024 * 1024
 MAX_TX_GAS = 10_000_000        # per transaction; dvm treats gas as the only bound
 MAX_BLOCK_GAS = 50_000_000     # per block, sum over transactions
@@ -71,6 +72,12 @@ class Transaction:
     nonce: int = 0
     pubkey: bytes = b""
     signature: bytes = b""
+    # Execution result, written into the block after the call runs.  Not
+    # covered by the signature (the sender signs before execution) and not
+    # part of hash(); every node re-executes and compares instead.
+    status: int = 0          # 0 = success, 1 = revert / out of gas
+    gas_left: int = 0
+    return_data: bytes = b""
 
     def unsigned_serialize(self) -> bytes:
         """Bytes covered by the signature (everything before pubkey/signature)."""
@@ -88,7 +95,26 @@ class Transaction:
         )
 
     def serialize(self) -> bytes:
-        return self.unsigned_serialize() + bytes(self.pubkey) + bytes(self.signature)
+        return (
+            self.unsigned_serialize()
+            + bytes(self.pubkey)
+            + bytes(self.signature)
+            + bytes([self.status & 0xFF])
+            + int(self.gas_left).to_bytes(8, "big")
+            + len(self.return_data).to_bytes(4, "big")
+            + bytes(self.return_data)
+        )
+
+    def with_result(self, status: int, gas_left: int,
+                    return_data: bytes) -> Transaction:
+        """Copy carrying an execution result (see ``status``)."""
+        return replace(self, status=int(status), gas_left=int(gas_left),
+                       return_data=bytes(return_data))
+
+    def result_matches(self, status: int, gas_left: int,
+                       return_data: bytes) -> bool:
+        return (self.status, self.gas_left, self.return_data) == (
+            int(status), int(gas_left), bytes(return_data))
 
     def signed(self, wallet) -> Transaction:
         """Return a copy of this transaction signed by ``wallet``."""
@@ -100,7 +126,6 @@ class Transaction:
         )
         tx.signature = wallet.sign(TX_SIGNING_PREFIX + tx.unsigned_serialize())
         return tx
-
     def verify(self) -> bool:
         """True when pubkey matches sender and the signature is valid."""
         if len(self.sender) != 20 or len(self.receiver) != 20:
@@ -139,13 +164,27 @@ class Transaction:
             raise ValueError("transaction truncated")
         pubkey = raw[off:off + 32]
         signature = raw[off + 32:off + 96]
+        off += 96
         if len(pubkey) != 32 or len(signature) != 64:
             raise ValueError("unsigned transaction")
+        if off + 13 > len(raw):
+            raise ValueError("transaction truncated")
+        status = raw[off]
+        off += 1
+        gas_left = int.from_bytes(raw[off:off + 8], "big")
+        off += 8
+        result_len = int.from_bytes(raw[off:off + 4], "big")
+        off += 4
+        result = raw[off:off + result_len]
+        if len(result) != result_len:
+            raise ValueError("transaction truncated")
         return cls(sender, receiver, amount, info, kind, gas, data, nonce,
-                   pubkey, signature)
+                   pubkey, signature, status, gas_left, result)
 
     def hash(self) -> bytes:
-        return BLAKE3(self.serialize())
+        """Identity of the transaction; result fields are not part of it."""
+        return BLAKE3(self.unsigned_serialize() + bytes(self.pubkey)
+                      + bytes(self.signature))
 
     def to_dict(self) -> dict:
         return {
@@ -159,6 +198,9 @@ class Transaction:
             "data": self.data.hex(),
             "pubkey": self.pubkey.hex(),
             "signature": self.signature.hex(),
+            "status": self.status,
+            "gas_left": self.gas_left,
+            "return_data": self.return_data.hex(),
         }
 
     @classmethod
@@ -174,6 +216,9 @@ class Transaction:
             nonce=int(d.get("nonce", 0)),
             pubkey=bytes.fromhex(d.get("pubkey", "")),
             signature=bytes.fromhex(d.get("signature", "")),
+            status=int(d.get("status", 0)),
+            gas_left=int(d.get("gas_left", 0)),
+            return_data=bytes.fromhex(d.get("return_data", "")),
         )
 
 
@@ -360,12 +405,12 @@ def mine_block(block: Block) -> Block:
 
 
 def balance_key(address: bytes) -> bytes:
-    """Storage key under which an address balance lives."""
-    return bytes(address).ljust(32, b"\x00")[:32]
+    """Database key under which an address balance lives."""
+    return db.balance_db_key(address)
 
 
 def balance_of(address: bytes) -> int:
-    return db.readbc(balance_key(address))
+    return db.read_balance(address)
 
 
 UINT64_MAX = (1 << 64) - 1
@@ -379,6 +424,9 @@ def tx_ranges_ok(tx: Transaction) -> bool:
         and 0 <= tx.nonce <= UINT64_MAX
         and -(1 << 255) <= tx.amount <= UINT256_MAX
         and 0 <= tx.kind <= 0xFF
+        and 0 <= tx.status <= 0xFF
+        and 0 <= tx.gas_left <= UINT64_MAX
+        and len(tx.return_data) <= MAX_RETURN_DATA
     )
 
 
@@ -389,6 +437,23 @@ def block_ranges_ok(block: Block) -> bool:
         and 0 <= block.height <= UINT64_MAX
         and 0 <= block.target <= UINT256_MAX
     )
+
+
+def result_fields_ok(tx: Transaction) -> bool:
+    """Consistency of the result fields with the transaction kind.
+
+    Shared by the block and the mempool gates so they cannot drift.  A
+    transaction admitted from the mempool has not run yet, so its fields are
+    still zero; a transaction inside a block carries the result it must have
+    produced.  Both forms are accepted here — the exact equality between a
+    block's fields and re-execution is ``_results_match``'s job.
+    """
+    if len(tx.return_data) > MAX_RETURN_DATA:
+        return False
+    if tx.kind == 2:
+        return tx.status in (0, 1) and 0 <= tx.gas_left <= tx.gas
+    return (tx.status == 0 and not tx.return_data
+            and tx.gas_left in (0, tx.gas))
 
 
 def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
@@ -403,6 +468,8 @@ def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
         return False
     if tx.kind == 2 and tx.gas <= 0:
         return False          # a contract call must declare its gas
+    if not result_fields_ok(tx):
+        return False
     if tx.nonce != expected_nonce:
         return False
     if not tx.verify():
@@ -417,18 +484,22 @@ def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
     return True
 
 
-def _execute_block(block: Block) -> tuple[dict, dict, dict] | None:
+def _execute_block(block: Block) -> tuple[dict, dict, dict, list] | None:
     """Apply a block to an overlay.
 
-    Returns ``(storage, code, nonces)`` or ``None`` when any transaction is
-    invalid.  Nothing is persisted here; ``add_block`` commits the result.
+    Returns ``(storage, code, nonces, results)`` or ``None`` when any
+    transaction is invalid.  ``results[i]`` is ``(status, gas_left,
+    return_data)`` computed for ``block.transactions[i]``: the miner writes
+    it into the transactions, and ``add_block`` checks the ones it received
+    against it.  Nothing is persisted here.
     """
     storage: dict = {}
     code: dict = {}
     nonces: dict[bytes, int] = {}
+    results: list[tuple[int, int, bytes]] = []
 
     def reader(key: bytes) -> int:
-        return storage.get(key, db.readbc(key))
+        return storage.get(key, db.read_raw(key))
 
     def nonce_of(address: bytes) -> int:
         return nonces.get(address, db.read_nonce(address))
@@ -451,24 +522,33 @@ def _execute_block(block: Block) -> tuple[dict, dict, dict] | None:
         if tx.kind == 1:  # deploy
             address = smartcontract.contract_address(tx.data)
             code[address] = bytes(tx.data)
+            results.append((0, tx.gas, b""))
         elif tx.kind == 2:  # contract call
             bytecode = code.get(tx.receiver, db.read_code(tx.receiver))
             if bytecode is None:
+                results.append((1, 0, b""))
                 continue
+            budget = min(tx.gas, MAX_TX_GAS)
             result = smartcontract.execute_contract(
                 bytecode, tx.receiver, tx.sender, bytes(tx.data),
-                min(tx.gas, MAX_TX_GAS), reader,
+                budget, reader,
             )
             if result.success:
                 storage.update(result.writes)
+            results.append((
+                0 if result.success else 1,
+                budget - result.gas_used,
+                result.return_data,
+            ))
         else:  # plain transfer
             sender_key = balance_key(tx.sender)
             receiver_key = balance_key(tx.receiver)
-            sender_bal = storage.get(sender_key, db.readbc(sender_key))
-            receiver_bal = storage.get(receiver_key, db.readbc(receiver_key))
+            sender_bal = storage.get(sender_key, db.read_raw(sender_key))
+            receiver_bal = storage.get(receiver_key, db.read_raw(receiver_key))
             storage[sender_key] = sender_bal - tx.amount
             storage[receiver_key] = receiver_bal + tx.amount
-    return storage, code, nonces
+            results.append((0, tx.gas, b""))
+    return storage, code, nonces, results
 
 
 def _validate_header(block: Block, prev_block: Block | None) -> bool:
@@ -507,10 +587,17 @@ def _validate_header(block: Block, prev_block: Block | None) -> bool:
 
 
 def validate_block(block: Block, prev_block: Block | None) -> bool:
-    """Header + transaction rules. Executes the block once (discarded)."""
+    """Header + transaction rules. Executes the block once (discarded).
+
+    Checks the same result fields that ``add_block`` does, so "valid" and
+    "accepted" never diverge.
+    """
     if not _validate_header(block, prev_block):
         return False
-    return _execute_block(block) is not None
+    applied = _execute_block(block)
+    if applied is None:
+        return False
+    return _results_match(block, applied[3])
 
 
 # ---------------------------------------------------------------------------
@@ -553,26 +640,47 @@ def loadblockchain() -> None:
     log.info("Loaded %d blocks (tip height %d)", len(blockchain), db.get_height())
 
 
-def add_block(block: Block) -> bool:
-    """Validate and append a block; persists it atomically with its writes."""
+def add_block(block: Block, applied: tuple | None = None) -> bool:
+    """Validate and append a block; persists it atomically with its writes.
+
+    ``applied`` is the result of ``_execute_block`` when the caller already
+    ran it (the miner does, before the proof of work); otherwise it is
+    computed here.  The block is executed exactly once either way.
+    """
     with _lock:
         prev = blockchain[-1] if blockchain else None
         if prev is not None and block.height <= prev.height:
             return False
         if not _validate_header(block, prev):
             return False
-        result = _execute_block(block)      # the only execution of this block
-        if result is None:
+        if applied is None:
+            applied = _execute_block(block)
+        if applied is None:
             return False
-        storage, code, nonces = result
-        db.commit_block(block.height, block.serialize(), block.hash(), storage, code,
-                        nonces=nonces)
-        blockchain.append(block)
-        # Drop included transactions from the mempool
-        included = {tx.hash() for tx in block.transactions}
-        mempool[:] = [tx for tx in mempool if tx.hash() not in included]
-        log.info("Block %d accepted (%d txs)", block.height, len(block.transactions))
-        return True
+        if not _results_match(block, applied[3]):
+            return False          # a peer's result fields do not re-execute
+        return _commit_block(block, applied)
+
+
+def _results_match(block: Block, computed: list) -> bool:
+    """True when every transaction carries the result we computed for it."""
+    if len(computed) != len(block.transactions):
+        return False
+    return all(tx.result_matches(*res)
+               for tx, res in zip(block.transactions, computed, strict=True))
+
+
+def _commit_block(block: Block, applied: tuple) -> bool:
+    """Persist an already executed block and add it to the in-memory chain."""
+    storage, code, nonces, _results = applied
+    db.commit_block(block.height, block.serialize(), block.hash(), storage, code,
+                    nonces=nonces)
+    blockchain.append(block)
+    # Drop included transactions from the mempool
+    included = {tx.hash() for tx in block.transactions}
+    mempool[:] = [tx for tx in mempool if tx.hash() not in included]
+    log.info("Block %d accepted (%d txs)", block.height, len(block.transactions))
+    return True
 
 
 def create_genesis() -> Block:
@@ -625,6 +733,8 @@ def add_transaction(tx: Transaction) -> bool:
             return False
         if tx.kind == 2 and tx.gas <= 0:
             return False
+        if not result_fields_ok(tx):
+            return False
         if len(tx.serialize()) > MAX_TX_SIZE:
             return False
         if tx.kind == 0:
@@ -663,7 +773,7 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
 
     def bal(address: bytes) -> int:
         key = balance_key(address)
-        return balances.get(key, db.readbc(key))
+        return balances.get(key, db.read_raw(key))
 
     for tx in mempool:
         if len(selected) >= limit:
@@ -674,6 +784,9 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
             continue
         if not tx.verify() or tx.kind not in (0, 1, 2):
             rejected.append(tx)
+            continue
+        if not result_fields_ok(tx):
+            rejected.append(tx)        # result fields do not fit the kind
             continue
         if tx.kind == 0:
             if tx.amount <= 0 or bytes(tx.sender) == bytes(tx.receiver):
@@ -728,6 +841,16 @@ def mine_once(miner: bytes = GENESIS_MINER) -> Block | None:
             height=height,
             miner=bytes(miner).ljust(20, b"\x00")[:20],
         )
+        applied = _execute_block(block)
+        if applied is None:
+            log.debug("candidate block could not be applied; nothing to mine")
+            return None
+        # Results are part of the Merkle root, so they must be filled in
+        # before the proof of work runs.
+        block.transactions = [
+            tx.with_result(*res)
+            for tx, res in zip(block.transactions, applied[3], strict=True)
+        ]
 
     mine_block(block)                      # slow; no lock held
 
@@ -736,7 +859,7 @@ def mine_once(miner: bytes = GENESIS_MINER) -> Block | None:
         if prev_now is not prev:
             log.debug("tip moved during mining; discarding the candidate block")
             return None
-        if not add_block(block):
+        if not add_block(block, applied):
             return None
         p2p.broadcast_block(block.to_dict())
         return block

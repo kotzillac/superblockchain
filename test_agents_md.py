@@ -46,10 +46,12 @@ class TestAgentsMd(unittest.TestCase):
         section = self.text.split("## Правила", 1)[1].split("## Формат данных", 1)[0]
         self.assertIn("GPL-3.0-or-later", section)
         self.assertIn("ed25519", section)
-        self.assertIn("meta:schema = 2", section)
+        self.assertIn("meta:schema = 3", section)
         self.assertIn("Дедупликацию делает `chain.add_transaction`", section)
         self.assertIn("next_nonce", section)
         self.assertIn("miner(20)", self.text)
+        self.assertIn("status(1)", self.text)
+        self.assertIn("balance:<20>", self.text)
 
 
 if __name__ == "__main__":

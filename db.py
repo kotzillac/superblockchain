@@ -61,6 +61,39 @@ def _storage_key(key: bytes | int) -> bytes:
     return b"storage:" + _encode(key)
 
 
+def storage_db_key(address: bytes, key: bytes | int) -> bytes:
+    """Storage slot of a contract: storage:<address(20)><key(32)>.
+
+    The address is the namespace, so a contract can only ever address its
+    own slots; balances live under a different prefix entirely.
+    """
+    return b"storage:" + bytes(address) + _encode(key)
+
+
+def balance_db_key(address: bytes) -> bytes:
+    """Balance of any address (wallet or contract): balance:<address(20)>."""
+    return b"balance:" + bytes(address)
+
+
+def read_raw(db_key: bytes) -> int:
+    """Read a fully built key, without adding a prefix."""
+    with _lock:
+        return _decode(_open().get(bytes(db_key)))
+
+
+def read_storage(address: bytes, key: bytes | int) -> int:
+    return read_raw(storage_db_key(address, key))
+
+
+def read_balance(address: bytes) -> int:
+    return read_raw(balance_db_key(address))
+
+
+def write_balance(address: bytes, value: bytes | int) -> None:
+    with _lock:
+        _open().put(balance_db_key(address), _encode(value))
+
+
 def _block_key(height: int) -> bytes:
     return b"block:" + int(height).to_bytes(8, "big")
 
@@ -120,6 +153,15 @@ def writebc_many(values: dict) -> None:
         _open().write(batch)
 
 
+def write_raw_many(values: dict) -> None:
+    """Write fully built keys (no prefix added) in one atomic batch."""
+    with _lock:
+        batch = rocksdict.WriteBatch()
+        for key, value in values.items():
+            batch.put(bytes(key), _encode(value))
+        _open().write(batch)
+
+
 def get_tip_hash() -> bytes | None:
     with _lock:
         return _open().get(b"meta:hash")
@@ -163,7 +205,7 @@ def commit_block(height: int, data: bytes, tip_hash: bytes,
         batch.put(b"meta:height", int(height).to_bytes(8, "big"))
         batch.put(b"meta:hash", bytes(tip_hash))
         for key, value in (storage or {}).items():
-            batch.put(_storage_key(key), _encode(value))
+            batch.put(bytes(key), _encode(value))
         for address, bytecode in (code or {}).items():
             batch.put(_code_key(address), bytes(bytecode))
         for address, value in (nonces or {}).items():

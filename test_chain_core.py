@@ -57,7 +57,7 @@ class TestDB(unittest.TestCase):
         self.assertEqual(db.read_code(b"\x01" * 20), b"code")
 
     def test_commit_block_atomic(self):
-        db.commit_block(0, b"genesis", b"\xaa" * 32, {b"k": 7})
+        db.commit_block(0, b"genesis", b"\xaa" * 32, {db._storage_key(b"k"): 7})
         self.assertEqual(db.get_height(), 0)
         self.assertEqual(db.get_tip_hash(), b"\xaa" * 32)
         self.assertEqual(db.readbc(b"k"), 7)
@@ -66,6 +66,21 @@ class TestDB(unittest.TestCase):
     def test_many(self):
         db.writebc_many({b"a": 1, b"b": 2})
         self.assertEqual(db.readbc_many([b"a", b"b", b"c"]), {b"a": 1, b"b": 2, b"c": 0})
+
+    def test_storage_and_balance_are_separate(self):
+        addr = b"\x01" * 20
+        db.write_balance(addr, 500)
+        self.assertEqual(db.read_balance(addr), 500)
+        self.assertEqual(db.read_storage(addr, 0), 0)
+        db._open().put(db.storage_db_key(addr, 0), (7).to_bytes(32, "big"))
+        self.assertEqual(db.read_storage(addr, 0), 7)
+        self.assertEqual(db.read_balance(addr), 500)
+
+    def test_storage_key_layout(self):
+        addr = b"\x02" * 20
+        self.assertEqual(db.storage_db_key(addr, 1),
+                         b"storage:" + addr + (1).to_bytes(32, "big"))
+        self.assertEqual(db.balance_db_key(addr), b"balance:" + addr)
 
 
 class TestMerkle(unittest.TestCase):
@@ -334,6 +349,27 @@ class TestContracts(unittest.TestCase):
         with self.assertRaises(MemoryError):
             dvm.write_mem(0, b"x")
 
+    def test_contract_cannot_touch_balances(self):
+        # The host only ever builds storage:<addr><key>; a contract's writes
+        # must land under its own address and never under balance:<addr>.
+        store = {}
+        addr, caller = b"\x11" * 20, b"\x22" * 20
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_SSTORE),
+            sc.addi(sc.A1, sc.ZERO, 0),
+            sc.addi(sc.A2, sc.ZERO, 9),
+            sc.ecall(),
+            sc.halt(),
+        )
+        r = sc.execute_contract(code, addr, caller, reader=lambda k: store.get(k, 0))
+        self.assertTrue(r.success)
+        self.assertEqual(list(r.writes), [db.storage_db_key(addr, 0)])
+        self.assertFalse(any(k.startswith(b"balance:") for k in r.writes))
+
+    def test_storage_key_is_direct(self):
+        self.assertEqual(sc.storage_key(b"\x33" * 20, 5),
+                         db.storage_db_key(b"\x33" * 20, 5))
+
     def test_out_of_gas(self):
         r = sc.execute_contract(
             counter_code(), b"\x11" * 20, b"\x22" * 20, gas=1, reader=lambda k: 0
@@ -374,6 +410,161 @@ class TestChain(unittest.TestCase):
         self.assertEqual(db.get_height(), 2)
         self.assertEqual(len(chain.mempool), 0)
 
+    def test_schema_is_three(self):
+        self.assertEqual(chain.SCHEMA, 3)
+        self.assertEqual(chain.MAX_TX_SIZE, 132 * 1024)
+
+    def test_result_fields_roundtrip(self):
+        tx = self.signed_tx(b"\x05" * 20, 0, kind=2, gas=1000, data=b"\x01")
+        tx = tx.with_result(1, 400, b"\x00\x00\x00\x00\x00\x00\x00\x07")
+        back = chain.Transaction.deserialize(tx.serialize())
+        self.assertEqual((back.status, back.gas_left, back.return_data),
+                         (1, 400, b"\x00\x00\x00\x00\x00\x00\x00\x07"))
+
+    def test_result_is_not_signed_and_hash_is_stable(self):
+        tx = self.signed_tx(b"\x05" * 20, 0, kind=2, gas=1000, data=b"\x01")
+        before = tx.hash()
+        tx = tx.with_result(1, 400, b"\x07")
+        self.assertTrue(tx.verify())
+        self.assertEqual(tx.hash(), before)
+
+    def test_truncated_result_is_rejected(self):
+        tx = self.signed_tx(b"\x05" * 20, 0, kind=2, gas=1000, data=b"\x01")
+        raw = tx.serialize()
+        with self.assertRaises(ValueError):
+            chain.Transaction.deserialize(raw[:-3])
+
+    def test_execute_block_returns_call_results(self):
+        chain.loadblockchain()
+        chain.create_genesis()
+        self.fund()
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_SSTORE),
+            sc.addi(sc.A1, sc.ZERO, 0),
+            sc.addi(sc.A2, sc.ZERO, 42),
+            sc.ecall(),
+            sc.addi(sc.A1, sc.ZERO, 7),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
+            sc.ecall(),
+            sc.halt(),
+        )
+        address = sc.contract_address(code)
+        base = chain.next_nonce(self.w.address)
+        deploy = self.signed_tx(b"\x00" * 20, 0, kind=1, data=code, nonce=base)
+        call = self.signed_tx(address, 0, kind=2, gas=100_000, nonce=base + 1)
+        transfer = self.signed_tx(b"\x09" * 20, 1, nonce=base + 2)
+        block = chain.Block(transactions=[deploy, call, transfer],
+                            height=chain.blockchain[-1].height + 1)
+        result = chain._execute_block(block)
+        self.assertIsNotNone(result)
+        results = result[3]
+        self.assertEqual(len(results), 3)
+        self.assertEqual(results[0], (0, deploy.gas, b""))
+        self.assertEqual(results[1][0], 0)                 # success
+        self.assertEqual(results[1][2], (7).to_bytes(8, "big"))
+        self.assertLessEqual(results[1][1], call.gas)
+        self.assertEqual(results[2], (0, transfer.gas, b""))
+
+    def test_mined_block_carries_call_result(self):
+        chain.loadblockchain()
+        chain.create_genesis()
+        self.fund()
+        code = sc.assemble(
+            sc.addi(sc.A1, sc.ZERO, 7),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
+            sc.ecall(),
+            sc.halt(),
+        )
+        address = sc.contract_address(code)
+        self.assertTrue(chain.add_transaction(
+            self.signed_tx(b"\x00" * 20, 0, kind=1, data=code)))
+        block = chain.mine_once(miner=self.w.address)
+        self.assertIsNotNone(block)
+        self.assertTrue(chain.add_transaction(
+            self.signed_tx(address, 0, kind=2, gas=100_000)))
+        block = chain.mine_once(miner=self.w.address)
+        call_tx = next(t for t in block.transactions if t.kind == 2)
+        self.assertEqual(call_tx.status, 0)
+        self.assertEqual(call_tx.return_data, (7).to_bytes(8, "big"))
+        self.assertLess(call_tx.gas_left, call_tx.gas)
+
+    def test_block_with_tampered_result_is_rejected(self):
+        chain.loadblockchain()
+        chain.create_genesis()
+        self.fund()
+        code = sc.assemble(
+            sc.addi(sc.A1, sc.ZERO, 7),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
+            sc.ecall(),
+            sc.halt(),
+        )
+        address = sc.contract_address(code)
+        chain.add_transaction(self.signed_tx(b"\x00" * 20, 0, kind=1, data=code))
+        chain.mine_once(miner=self.w.address)
+        call = self.signed_tx(address, 0, kind=2, gas=100_000)
+        prev = chain.blockchain[-1]
+        candidate = chain.Block(
+            transactions=[call],
+            previous_hash=prev.hash(),
+            target=chain.compute_target(prev.height + 1, prev),
+            timestamp=prev.timestamp + 1,
+            height=prev.height + 1,
+            miner=self.w.address,
+        )
+        applied = chain._execute_block(candidate)
+        self.assertIsNotNone(applied)
+        # Re-execution says the call returned 7; the block claims 99.
+        self.assertEqual(applied[3][0][2], (7).to_bytes(8, "big"))
+        forged = call.with_result(0, applied[3][0][1], (99).to_bytes(8, "big"))
+        bad = chain.Block(
+            transactions=[forged],
+            previous_hash=prev.hash(),
+            target=candidate.target,
+            timestamp=prev.timestamp + 1,
+            height=prev.height + 1,
+            miner=self.w.address,
+        )
+        chain.mine_block(bad)
+        self.assertFalse(chain.add_block(bad))
+
+    def test_validate_block_rejects_tampered_result(self):
+        # validate_block is the "is this valid" gate; it must agree with
+        # add_block and reject a forged result even when called alone.
+        chain.loadblockchain()
+        chain.create_genesis()
+        self.fund()
+        code = sc.assemble(
+            sc.addi(sc.A1, sc.ZERO, 7),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
+            sc.ecall(),
+            sc.halt(),
+        )
+        address = sc.contract_address(code)
+        chain.add_transaction(self.signed_tx(b"\x00" * 20, 0, kind=1, data=code))
+        chain.mine_once(miner=self.w.address)
+        call = self.signed_tx(address, 0, kind=2, gas=100_000)
+        prev = chain.blockchain[-1]
+        candidate = chain.Block(
+            transactions=[call],
+            previous_hash=prev.hash(),
+            target=chain.compute_target(prev.height + 1, prev),
+            timestamp=prev.timestamp + 1,
+            height=prev.height + 1,
+            miner=self.w.address,
+        )
+        applied = chain._execute_block(candidate)
+        forged = call.with_result(0, applied[3][0][1], (99).to_bytes(8, "big"))
+        bad = chain.Block(
+            transactions=[forged],
+            previous_hash=prev.hash(),
+            target=candidate.target,
+            timestamp=prev.timestamp + 1,
+            height=prev.height + 1,
+            miner=self.w.address,
+        )
+        chain.mine_block(bad)
+        self.assertFalse(chain.validate_block(bad, prev))
+
     def test_tx_block_roundtrip(self):
         tx = self.signed_tx(b"\x02" * 20, 100, additional_info=b"info", kind=2, gas=5000)
         tx2 = chain.Transaction.deserialize(tx.serialize())
@@ -386,6 +577,23 @@ class TestChain(unittest.TestCase):
         self.assertEqual(len(block2.transactions), 1)
         self.assertEqual(block2.transactions[0].hash(), tx.hash())
         self.assertEqual(block2.miner, self.w.address)
+
+    def test_call_contract_persists_store_under_contract_slot(self):
+        # call_contract is the public non-block path; its writes must land
+        # in the real slot, not in a double-prefixed shadow key.
+        db.close()
+        db.DB_PATH = tempfile.mkdtemp(prefix="dochacoin-call-")
+        code = sc.assemble(
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_SSTORE),
+            sc.addi(sc.A1, sc.ZERO, 3),
+            sc.addi(sc.A2, sc.ZERO, 11),
+            sc.ecall(),
+            sc.halt(),
+        )
+        address = sc.deploy_contract(code, b"\x22" * 20)
+        result = sc.call_contract(address, b"\x22" * 20)
+        self.assertTrue(result.success)
+        self.assertEqual(db.read_storage(address, 3), 11)
 
     def test_contract_deploy_and_call_in_block(self):
         chain.loadblockchain()
@@ -401,7 +609,7 @@ class TestChain(unittest.TestCase):
         self.assertTrue(chain.add_transaction(call))
         self.assertIsNotNone(chain.mine_once(miner=self.w.address))
         key = sc.storage_key(address, 0)
-        self.assertEqual(db.readbc(key), 1)
+        self.assertEqual(db.read_raw(key), 1)
 
 
 if __name__ == "__main__":
