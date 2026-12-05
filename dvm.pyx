@@ -12,6 +12,38 @@ from cpython.bytes cimport PyBytes_FromStringAndSize
 cdef int32_t MEM_WORDS = 1048576
 cdef uint32_t MEM_BYTES = <uint32_t>MEM_WORDS * 4
 
+# Pointer to the block currently owned by ``execute``; set only while a
+# system call runs, so the host helpers below can reach the same memory.
+cdef int32_t* _CURRENT_MEMORY = NULL
+
+# Gas left at the last executed instruction.  A syscall handler may raise to
+# end the run early (contract RETURN); the caller then reads the remaining
+# gas from here instead of the normal ``(None, gas)`` return value.
+cdef int32_t _CURRENT_GAS = 0
+
+
+def gas_left() -> int:
+    """Gas remaining at the last executed instruction (host-side only)."""
+    return _CURRENT_GAS
+
+
+def charge_gas(amount: int) -> bint:
+    """Charge ``amount`` gas for host-side work inside a system call.
+
+    Returns ``False`` when the call cannot afford it; the handler must then
+    abort the call (a revert), which makes the failure deterministic and
+    identical on every node.  The interpreter picks up the new balance
+    after the system call returns.
+    """
+    global _CURRENT_GAS
+    if amount < 0:
+        return False
+    if _CURRENT_GAS < amount:
+        _CURRENT_GAS = 0
+        return False
+    _CURRENT_GAS -= amount
+    return True
+
 # ---------------------------------------------------------------------------
 # Bit helpers
 # ---------------------------------------------------------------------------
@@ -93,7 +125,8 @@ cdef inline void mem_write(int32_t* mem, uint32_t addr, uint32_t value, int32_t 
 # ---------------------------------------------------------------------------
 # Interpreter
 # ---------------------------------------------------------------------------
-def execute(code: bytes, gas: int, systemcall: Callable[[int, int, int, int, bytes], tuple[bytes | None, int]]) -> tuple[int | None, int]:
+def execute(code: bytes, gas: int, systemcall: Callable[[int, int, int, int, int, bytes], tuple[bytes | None, int]]) -> tuple[int | None, int]:
+    global _CURRENT_MEMORY, _CURRENT_GAS
     cdef int32_t[32] registers
     memset(&registers[0], 0, sizeof(registers))
 
@@ -116,7 +149,7 @@ def execute(code: bytes, gas: int, systemcall: Callable[[int, int, int, int, byt
     cdef uint32_t copy_len
     cdef bytes input_bytes
     cdef bytes response
-    cdef object out_buf, resu, resu32
+    cdef object out_buf, resu
     cdef bint normal_exit = False
 
     bc = code
@@ -144,6 +177,7 @@ def execute(code: bytes, gas: int, systemcall: Callable[[int, int, int, int, byt
             if gas < 2:
                 break                                         # out of gas -> stop
             gas -= 2
+            _CURRENT_GAS = gas
 
             if opcode == 0b0110011:            # OP : R-type
                 rd     = (instraw >> 7) & 0x1f
@@ -349,22 +383,29 @@ def execute(code: bytes, gas: int, systemcall: Callable[[int, int, int, int, byt
             elif opcode == 0b1110011:            # SYSTEM : ECALL
                 if instraw != 0x00000073:
                     break                          # EBREAK or illegal SYSTEM
-                if not mem_range_ok(<uint32_t>registers[14], 64):
+                if not mem_range_ok(<uint32_t>registers[16], 64):
                     break                          # syscall buffer outside VM memory -> stop
 
                 for i in range(64):
-                    buff[i] = <uint8_t>mem_read(memory, <uint32_t>registers[14] + i, 1, 0)
+                    buff[i] = <uint8_t>mem_read(memory, <uint32_t>registers[16] + i, 1, 0)
                 input_bytes = PyBytes_FromStringAndSize(<char*>buff, 64)
-                out_buf, resu = systemcall(registers[10], registers[11], registers[12], registers[13], input_bytes)
+                # ABI: a0 = syscall number, a1..a4 = arguments, a6 = buffer pointer.
+                call_args = (registers[10], registers[11], registers[12],
+                             registers[13], registers[14], input_bytes)
+                _CURRENT_MEMORY = memory
+                try:
+                    out_buf, resu = systemcall(*call_args)
+                finally:
+                    _CURRENT_MEMORY = NULL
+                gas = _CURRENT_GAS
                 if out_buf is not None:
                     response = out_buf if isinstance(out_buf, bytes) else bytes(out_buf)
                     copy_len = <uint32_t>len(response)
                     if copy_len > 64:
                         copy_len = 64
                     for i in range(copy_len):
-                        mem_write(memory, <uint32_t>registers[14] + i, <uint32_t>response[i], 1)
-                resu32 = resu & 0xffffffff
-                registers[10] = sext(<uint32_t>resu32, 32)
+                        mem_write(memory, <uint32_t>registers[16] + i, <uint32_t>response[i], 1)
+                registers[10] = sext(<uint32_t>(resu & 0xffffffff), 32)
 
             else:
                 break                             # illegal instruction -> stop
@@ -376,3 +417,53 @@ def execute(code: bytes, gas: int, systemcall: Callable[[int, int, int, int, byt
         return (None, gas)
     finally:
         free(memory)
+
+
+# ---------------------------------------------------------------------------
+# Host access to VM memory during a system call
+# ---------------------------------------------------------------------------
+# The host receives the VM memory pointer inside ``execute``; these helpers
+# live outside the interpreter so they can be called from a syscall handler
+# during the callback.  They operate on the same ``int32_t*`` block and use
+# the same bounds rules as the interpreter.
+def read_mem(addr: int, size: int) -> bytes:
+    """Read ``size`` bytes at ``addr`` from the VM memory block.
+
+    ``addr`` is an absolute byte address; ``read_mem`` is only valid while
+    a system call runs (the memory block is alive only then).  Raises
+    ``MemoryError`` when the range lies outside the VM address space.
+    """
+    cdef int32_t* mem = _CURRENT_MEMORY
+    cdef uint32_t a = <uint32_t>addr
+    cdef uint32_t n = <uint32_t>size
+    cdef uint32_t i
+    if mem == NULL:
+        raise MemoryError("VM memory is not available outside a system call")
+    if n == 0:
+        return b""
+    if not mem_range_ok(a, n):
+        raise MemoryError("read outside VM memory")
+    out = bytearray(n)
+    for i in range(n):
+        out[i] = <int>mem_read(mem, a + i, 1, 0) & 0xff
+    return bytes(out)
+
+
+def write_mem(addr: int, data: bytes) -> None:
+    """Write ``data`` at ``addr`` into the VM memory block.
+
+    Raises ``MemoryError`` when the range lies outside the VM address space.
+    """
+    cdef int32_t* mem = _CURRENT_MEMORY
+    cdef const uint8_t[:] src = data
+    cdef uint32_t a = <uint32_t>addr
+    cdef uint32_t n = <uint32_t>len(src)
+    cdef uint32_t i
+    if mem == NULL:
+        raise MemoryError("VM memory is not available outside a system call")
+    if n == 0:
+        return
+    if not mem_range_ok(a, n):
+        raise MemoryError("write outside VM memory")
+    for i in range(n):
+        mem_write(mem, a + i, <uint32_t>src[i], 1)

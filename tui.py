@@ -183,8 +183,8 @@ class DochacoinApp(App):
                     yield Label("Адрес контракта")
                     yield Input(placeholder="40 hex-символов", id="call-address")
                 with Horizontal(classes="field-row"):
-                    yield Label("Аргументы")
-                    yield Input(placeholder="1 2 3", id="call-args")
+                    yield Label("Calldata (hex)")
+                    yield Input(placeholder="deadbeef", id="call-data")
                 with Horizontal(classes="field-row"):
                     yield Label("Газ")
                     yield Input(placeholder="100000", id="call-gas")
@@ -357,11 +357,11 @@ class DochacoinApp(App):
 
     def _call(self) -> None:
         address = self.query_one("#call-address", Input).value.strip()
-        raw_args = self.query_one("#call-args", Input).value.replace(",", " ").split()
+        raw_calldata = self.query_one("#call-data", Input).value.strip()
         raw_gas = self.query_one("#call-gas", Input).value.strip() or "100000"
         try:
-            args = [int(a) for a in raw_args]
-            tx_hash = self.controller.call(address, args, int(raw_gas))
+            calldata = bytes.fromhex("".join(raw_calldata.split()))
+            tx_hash = self.controller.call(address, calldata, int(raw_gas))
         except Exception as exc:
             self.log_error(exc)
             return

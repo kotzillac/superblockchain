@@ -38,8 +38,8 @@ class FakeController:
         self.calls.append(("deploy", code))
         return "cc" * 20
 
-    def call(self, addr, args, gas=100_000):
-        self.calls.append(("call", addr, tuple(args)))
+    def call(self, addr, calldata=b"", gas=100_000):
+        self.calls.append(("call", addr, bytes(calldata)))
         return "dd" * 32
 
 
