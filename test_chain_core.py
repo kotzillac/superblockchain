@@ -461,6 +461,68 @@ class TestChain(unittest.TestCase):
         self.assertLessEqual(results[1][1], call.gas)
         self.assertEqual(results[2], (0, transfer.gas, b""))
 
+    def test_mined_block_carries_call_result(self):
+        chain.loadblockchain()
+        chain.create_genesis()
+        self.fund()
+        code = sc.assemble(
+            sc.addi(sc.A1, sc.ZERO, 7),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
+            sc.ecall(),
+            sc.halt(),
+        )
+        address = sc.contract_address(code)
+        self.assertTrue(chain.add_transaction(
+            self.signed_tx(b"\x00" * 20, 0, kind=1, data=code)))
+        block = chain.mine_once(miner=self.w.address)
+        self.assertIsNotNone(block)
+        self.assertTrue(chain.add_transaction(
+            self.signed_tx(address, 0, kind=2, gas=100_000)))
+        block = chain.mine_once(miner=self.w.address)
+        call_tx = next(t for t in block.transactions if t.kind == 2)
+        self.assertEqual(call_tx.status, 0)
+        self.assertEqual(call_tx.return_data, (7).to_bytes(8, "big"))
+        self.assertLess(call_tx.gas_left, call_tx.gas)
+
+    def test_block_with_tampered_result_is_rejected(self):
+        chain.loadblockchain()
+        chain.create_genesis()
+        self.fund()
+        code = sc.assemble(
+            sc.addi(sc.A1, sc.ZERO, 7),
+            sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
+            sc.ecall(),
+            sc.halt(),
+        )
+        address = sc.contract_address(code)
+        chain.add_transaction(self.signed_tx(b"\x00" * 20, 0, kind=1, data=code))
+        chain.mine_once(miner=self.w.address)
+        call = self.signed_tx(address, 0, kind=2, gas=100_000)
+        prev = chain.blockchain[-1]
+        candidate = chain.Block(
+            transactions=[call],
+            previous_hash=prev.hash(),
+            target=chain.compute_target(prev.height + 1, prev),
+            timestamp=prev.timestamp + 1,
+            height=prev.height + 1,
+            miner=self.w.address,
+        )
+        applied = chain._execute_block(candidate)
+        self.assertIsNotNone(applied)
+        # Re-execution says the call returned 7; the block claims 99.
+        self.assertEqual(applied[3][0][2], (7).to_bytes(8, "big"))
+        forged = call.with_result(0, applied[3][0][1], (99).to_bytes(8, "big"))
+        bad = chain.Block(
+            transactions=[forged],
+            previous_hash=prev.hash(),
+            target=candidate.target,
+            timestamp=prev.timestamp + 1,
+            height=prev.height + 1,
+            miner=self.w.address,
+        )
+        chain.mine_block(bad)
+        self.assertFalse(chain.add_block(bad))
+
     def test_tx_block_roundtrip(self):
         tx = self.signed_tx(b"\x02" * 20, 100, additional_info=b"info", kind=2, gas=5000)
         tx2 = chain.Transaction.deserialize(tx.serialize())

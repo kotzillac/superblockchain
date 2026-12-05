@@ -439,6 +439,23 @@ def block_ranges_ok(block: Block) -> bool:
     )
 
 
+def result_fields_ok(tx: Transaction) -> bool:
+    """Consistency of the result fields with the transaction kind.
+
+    Shared by the block and the mempool gates so they cannot drift.  A
+    transaction admitted from the mempool has not run yet, so its fields are
+    still zero; a transaction inside a block carries the result it must have
+    produced.  Both forms are accepted here — the exact equality between a
+    block's fields and re-execution is ``_results_match``'s job.
+    """
+    if len(tx.return_data) > MAX_RETURN_DATA:
+        return False
+    if tx.kind == 2:
+        return tx.status in (0, 1) and 0 <= tx.gas_left <= tx.gas
+    return (tx.status == 0 and not tx.return_data
+            and tx.gas_left in (0, tx.gas))
+
+
 def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
     """Consensus rules for one transaction inside a block."""
     if not tx_ranges_ok(tx):
@@ -451,11 +468,8 @@ def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
         return False
     if tx.kind == 2 and tx.gas <= 0:
         return False          # a contract call must declare its gas
-    if tx.kind == 2:
-        if tx.gas_left > tx.gas:
-            return False
-    elif tx.status != 0 or tx.gas_left != tx.gas or tx.return_data:
-        return False          # only a contract call carries a result
+    if not result_fields_ok(tx):
+        return False
     if tx.nonce != expected_nonce:
         return False
     if not tx.verify():
@@ -619,26 +633,47 @@ def loadblockchain() -> None:
     log.info("Loaded %d blocks (tip height %d)", len(blockchain), db.get_height())
 
 
-def add_block(block: Block) -> bool:
-    """Validate and append a block; persists it atomically with its writes."""
+def add_block(block: Block, applied: tuple | None = None) -> bool:
+    """Validate and append a block; persists it atomically with its writes.
+
+    ``applied`` is the result of ``_execute_block`` when the caller already
+    ran it (the miner does, before the proof of work); otherwise it is
+    computed here.  The block is executed exactly once either way.
+    """
     with _lock:
         prev = blockchain[-1] if blockchain else None
         if prev is not None and block.height <= prev.height:
             return False
         if not _validate_header(block, prev):
             return False
-        result = _execute_block(block)      # the only execution of this block
-        if result is None:
+        if applied is None:
+            applied = _execute_block(block)
+        if applied is None:
             return False
-        storage, code, nonces, _results = result
-        db.commit_block(block.height, block.serialize(), block.hash(), storage, code,
-                        nonces=nonces)
-        blockchain.append(block)
-        # Drop included transactions from the mempool
-        included = {tx.hash() for tx in block.transactions}
-        mempool[:] = [tx for tx in mempool if tx.hash() not in included]
-        log.info("Block %d accepted (%d txs)", block.height, len(block.transactions))
-        return True
+        if not _results_match(block, applied[3]):
+            return False          # a peer's result fields do not re-execute
+        return _commit_block(block, applied)
+
+
+def _results_match(block: Block, computed: list) -> bool:
+    """True when every transaction carries the result we computed for it."""
+    if len(computed) != len(block.transactions):
+        return False
+    return all(tx.result_matches(*res)
+               for tx, res in zip(block.transactions, computed, strict=True))
+
+
+def _commit_block(block: Block, applied: tuple) -> bool:
+    """Persist an already executed block and add it to the in-memory chain."""
+    storage, code, nonces, _results = applied
+    db.commit_block(block.height, block.serialize(), block.hash(), storage, code,
+                    nonces=nonces)
+    blockchain.append(block)
+    # Drop included transactions from the mempool
+    included = {tx.hash() for tx in block.transactions}
+    mempool[:] = [tx for tx in mempool if tx.hash() not in included]
+    log.info("Block %d accepted (%d txs)", block.height, len(block.transactions))
+    return True
 
 
 def create_genesis() -> Block:
@@ -691,6 +726,8 @@ def add_transaction(tx: Transaction) -> bool:
             return False
         if tx.kind == 2 and tx.gas <= 0:
             return False
+        if not result_fields_ok(tx):
+            return False
         if len(tx.serialize()) > MAX_TX_SIZE:
             return False
         if tx.kind == 0:
@@ -740,6 +777,9 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
             continue
         if not tx.verify() or tx.kind not in (0, 1, 2):
             rejected.append(tx)
+            continue
+        if not result_fields_ok(tx):
+            rejected.append(tx)        # result fields do not fit the kind
             continue
         if tx.kind == 0:
             if tx.amount <= 0 or bytes(tx.sender) == bytes(tx.receiver):
@@ -794,6 +834,16 @@ def mine_once(miner: bytes = GENESIS_MINER) -> Block | None:
             height=height,
             miner=bytes(miner).ljust(20, b"\x00")[:20],
         )
+        applied = _execute_block(block)
+        if applied is None:
+            log.debug("candidate block could not be applied; nothing to mine")
+            return None
+        # Results are part of the Merkle root, so they must be filled in
+        # before the proof of work runs.
+        block.transactions = [
+            tx.with_result(*res)
+            for tx, res in zip(block.transactions, applied[3], strict=True)
+        ]
 
     mine_block(block)                      # slow; no lock held
 
@@ -802,7 +852,7 @@ def mine_once(miner: bytes = GENESIS_MINER) -> Block | None:
         if prev_now is not prev:
             log.debug("tip moved during mining; discarding the candidate block")
             return None
-        if not add_block(block):
+        if not add_block(block, applied):
             return None
         p2p.broadcast_block(block.to_dict())
         return block
