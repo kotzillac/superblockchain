@@ -21,7 +21,6 @@ import p2p
 import smartcontract
 from dHeavyHash import dHeavyHash
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("dochacoin.chain")
 
 
