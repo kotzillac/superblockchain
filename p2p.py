@@ -41,15 +41,15 @@ SYNC_PROTOCOL = "/dochacoin/sync/1.0.0"
 GOSSIP_PROTOCOLS = ["/meshsub/1.2.0", "/meshsub/1.1.0", "/meshsub/1.0.0"]
 
 MAX_SYNC_BATCH = 128
-DISCOVER_INTERVAL = 30.0
-PEER_SWEEP_INTERVAL = 60.0
+DISCOVER_INTERVAL = 10.0      # was 30s — discover peers more aggressively
+PEER_SWEEP_INTERVAL = 30.0    # was 60s — sweep peers more often
 SYNC_GATE_TIMEOUT = 30.0
 MAX_INBOUND_RPC = 16 * 1024 * 1024
 SYNC_LINE_LIMIT = 8 * 1024 * 1024   # one NDJSON block line
 SEEN_CACHE_MAX = 4096
 SYNC_IO_TIMEOUT = 20.0       # one stream exchange must not hang sync forever
 MAX_CATCH_UP_ROUNDS = 64     # batches per sweep; keeps a late node catching up
-SYNC_RETRY_INTERVAL = 5.0    # while behind, retry often instead of waiting a minute
+SYNC_RETRY_INTERVAL = 3.0    # was 5s — retry sync faster while behind
 ZERO32 = b"\x00" * 32
 
 
@@ -350,8 +350,8 @@ class P2PNode:
         from libp2p.tools.anyio_service import background_trio_service
 
         router = gossipsub.GossipSub(protocols=GOSSIP_PROTOCOLS,  # type: ignore[arg-type]
-                                     degree=6, degree_low=4, degree_high=12,
-                                     heartbeat_interval=2)
+                                     degree=8, degree_low=6, degree_high=16,
+                                     heartbeat_interval=1)
         ps = pubsub.Pubsub(host=host, router=router,
                            max_inbound_rpc_size=MAX_INBOUND_RPC)
         ps.set_topic_validator(TOPIC_TX, lambda _peer, msg: structural_validator(msg.data),
