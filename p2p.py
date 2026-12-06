@@ -27,7 +27,7 @@ import threading
 import time
 
 import trio
-from libp2p import FileSystemKeyStore, new_host
+from libp2p import FileSystemKeyStore, kad_dht, new_host
 from libp2p.discovery.rendezvous import RendezvousClient
 from multiaddr import Multiaddr
 
@@ -39,6 +39,8 @@ TOPIC_BLOCK = "dochacoin/block"
 SYNC_PROTOCOL = "/dochacoin/sync/1.0.0"
 # GossipSub protocol versions — try 1.2 first, fall back to 1.1 and 1.0 for compat
 GOSSIP_PROTOCOLS = ["/meshsub/1.2.0", "/meshsub/1.1.0", "/meshsub/1.0.0"]
+# Kademlia DHT protocol prefix
+KAD_PROTOCOL_PREFIX = "/dochacoin/kad"
 
 MAX_SYNC_BATCH = 128
 DISCOVER_INTERVAL = 10.0      # was 30s — discover peers more aggressively
@@ -359,11 +361,22 @@ class P2PNode:
         ps.set_topic_validator(TOPIC_BLOCK, lambda _peer, msg: structural_validator(msg.data),
                                is_async_validator=False)
 
-        async with background_trio_service(ps):
+        # Kademlia DHT for peer discovery and content routing
+        dht = kad_dht.KadDHT(
+            host=host,
+            mode=kad_dht.DHTMode.SERVER,  # we are a full DHT node
+            protocol_prefix=KAD_PROTOCOL_PREFIX,
+            enable_providers=True,
+            enable_values=True,
+            enable_random_walk=True,
+        )
+
+        async with background_trio_service(ps), background_trio_service(dht):
             tx_sub = await ps.subscribe(TOPIC_TX)
             block_sub = await ps.subscribe(TOPIC_BLOCK)
             self._ready.set()
-            log.info("[*] P2P node %s listening on %s", self._peer_id, self._addrs)
+            log.info("[*] P2P node %s listening on %s (GossipSub + Kademlia DHT)",
+                     self._peer_id, self._addrs)
 
             async with trio.open_nursery() as nursery:
                 nursery.start_soon(self._read_topic, ps, tx_sub, self.on_tx_received)

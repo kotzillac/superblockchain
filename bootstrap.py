@@ -25,7 +25,7 @@ import socket
 import sys
 
 import trio
-from libp2p import FileSystemKeyStore, new_host
+from libp2p import FileSystemKeyStore, kad_dht, new_host
 from libp2p.discovery.rendezvous import RendezvousService
 from libp2p.pubsub import gossipsub, pubsub
 from libp2p.tools.anyio_service import background_trio_service
@@ -40,6 +40,8 @@ DEFAULT_PORT = 4001
 
 # GossipSub protocol versions — match p2p.py
 GOSSIP_PROTOCOLS = ["/meshsub/1.2.0", "/meshsub/1.1.0", "/meshsub/1.0.0"]
+# Kademlia DHT protocol prefix — match p2p.py
+KAD_PROTOCOL_PREFIX = "/dochacoin/kad"
 TOPIC_TX = "dochacoin/tx"
 TOPIC_BLOCK = "dochacoin/block"
 
@@ -98,11 +100,23 @@ async def _serve(port: int, data_dir: str, enable_mdns: bool) -> None:
                                          heartbeat_interval=1)
             ps = pubsub.Pubsub(host=host, router=router)
 
-            async with background_trio_service(ps):
+            # Kademlia DHT for peer discovery and content routing
+            dht = kad_dht.KadDHT(
+                host=host,
+                mode=kad_dht.DHTMode.SERVER,  # we are a full DHT node
+                protocol_prefix=KAD_PROTOCOL_PREFIX,
+                enable_providers=True,
+                enable_values=True,
+                enable_random_walk=True,
+            )
+
+            async with background_trio_service(ps), background_trio_service(dht):
                 await ps.subscribe(TOPIC_TX)
                 await ps.subscribe(TOPIC_BLOCK)
-                log.info("[*] Bootstrap node %s listening on %s (GossipSub + rendezvous)",
-                         host.get_id(), host.get_addrs())
+                log.info(
+                    "[*] Bootstrap node %s listening on %s "
+                    "(GossipSub + Kademlia DHT + rendezvous)",
+                    host.get_id(), host.get_addrs())
 
                 print(format_addr(host, port), flush=True)
                 with trio.open_signal_receiver(signal.SIGINT) as signals:
