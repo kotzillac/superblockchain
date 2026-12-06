@@ -429,6 +429,10 @@ class P2PNode:
 
         This must happen *after* the pubsub service starts: a peer connected
         before GossipSub exists never joins the mesh and receives nothing.
+
+        Bootstrap peers may be rendezvous-only (no GossipSub). We connect
+        anyway for discovery; stream errors for unsupported protocols are
+        logged at debug level and don't abort.
         """
         for addr in self.bootstrap_addrs:
             try:
@@ -438,7 +442,11 @@ class P2PNode:
                 await host.connect(info)
                 log.info("[*] connected to bootstrap peer %s", info.peer_id)
             except Exception:
-                log.debug("bootstrap connect to %s failed", addr, exc_info=True)
+                # Peer may not support GossipSub (e.g. rendezvous-only bootstrap).
+                # That's fine — discovery will find mesh peers.
+                log.debug(
+                    "bootstrap connect to %s failed (may be rendezvous-only)",
+                    addr, exc_info=True)
 
     async def _discovery_loop(self, host) -> None:
         await self._connect_bootstrap_peers(host)
