@@ -37,7 +37,8 @@ NS = "/dochacoin/1"
 TOPIC_TX = "dochacoin/tx"
 TOPIC_BLOCK = "dochacoin/block"
 SYNC_PROTOCOL = "/dochacoin/sync/1.0.0"
-GOSSIP_PROTOCOL = "/meshsub/1.2.0"
+# GossipSub protocol versions — try 1.2 first, fall back to 1.1 and 1.0 for compat
+GOSSIP_PROTOCOLS = ["/meshsub/1.2.0", "/meshsub/1.1.0", "/meshsub/1.0.0"]
 
 MAX_SYNC_BATCH = 128
 DISCOVER_INTERVAL = 30.0
@@ -348,7 +349,7 @@ class P2PNode:
         from libp2p.pubsub import gossipsub, pubsub
         from libp2p.tools.anyio_service import background_trio_service
 
-        router = gossipsub.GossipSub(protocols=[GOSSIP_PROTOCOL],  # type: ignore[list-item]
+        router = gossipsub.GossipSub(protocols=GOSSIP_PROTOCOLS,  # type: ignore[arg-type]
                                      degree=6, degree_low=4, degree_high=12,
                                      heartbeat_interval=2)
         ps = pubsub.Pubsub(host=host, router=router,
