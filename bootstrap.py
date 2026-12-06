@@ -104,7 +104,7 @@ async def _serve(port: int, data_dir: str, enable_mdns: bool) -> None:
             dht = kad_dht.KadDHT(
                 host=host,
                 mode=kad_dht.DHTMode.SERVER,  # we are a full DHT node
-                protocol_prefix=KAD_PROTOCOL_PREFIX,
+                protocol_prefix=KAD_PROTOCOL_PREFIX,  # type: ignore[arg-type]
                 enable_providers=True,
                 enable_values=True,
                 enable_random_walk=True,
