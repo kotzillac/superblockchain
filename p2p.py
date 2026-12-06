@@ -406,15 +406,10 @@ class P2PNode:
             if self._already_seen(bytes(msg.data)):
                 continue
             try:
-                is_new = callback(data)
+                callback(data)
             except Exception:
                 log.exception("topic callback failed")
                 continue
-            if is_new and not _is_own_message(msg, self._peer_id):
-                try:
-                    await ps.publish(msg.topicIDs[0], msg.data)
-                except Exception:
-                    log.warning("republish to %s failed", msg.topicIDs[0], exc_info=True)
 
     async def _drain_outbound(self, ps) -> None:
         while not self._stop.is_set():
@@ -492,17 +487,14 @@ class P2PNode:
 
     def _make_sync_handler(self, host):
         async def handler(stream) -> None:
+            buffer = NdJsonBuffer()
             try:
                 while True:
-                    line = await stream.read(65536)
-                    if not line:
+                    chunk = await stream.read(65536)
+                    if not chunk:
                         break
-                    for raw in line.split(b"\n"):
-                        if not raw.strip():
-                            continue
-                        request = decode_line(raw)
-                        if request is None:
-                            continue
+                    buffer.feed(chunk)
+                    for request in buffer.pop_messages():
                         reply = self.sync_reply(request)
                         items = reply if isinstance(reply, list) else [reply]
                         for item in items:

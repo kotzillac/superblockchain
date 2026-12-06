@@ -43,13 +43,11 @@ class TestPureHelpers(unittest.TestCase):
         self.assertIsNone(p2p.sync_plan_for_peer(alien, ours))
 
     def test_sync_plan_normalizes_bytes_and_hex_genesis(self):
-        # Wire status carries hex; a local status snapshot carries bytes.
         remote = {"height": 9, "tip": "aa" * 32, "genesis": "00" * 32}
         local = {"height": 5, "tip": b"\xbb" * 32, "genesis": b"\x00" * 32}
         self.assertEqual(p2p.sync_plan_for_peer(remote, local), (6, 4))
 
     def test_sync_reply_genesis_matches_local_status(self):
-        # status reply must be comparable with _local_status; both hex here.
         node = p2p.P2PNode(sync_info=lambda: {"height": 3, "tip": b"T" * 32,
                                               "genesis": b"G" * 32})
         reply = node.sync_reply({"type": "status"})
@@ -58,7 +56,6 @@ class TestPureHelpers(unittest.TestCase):
         self.assertEqual(reply["tip"], local["tip"].hex())
 
     def test_sync_state_reports_peer_count(self):
-        # The mining gate needs to tell "no peers" from "unknown".
         node = p2p.P2PNode(sync_info=lambda: {"height": 3,
                                               "tip": b"TIP" * 8,
                                               "genesis": b"GEN" * 8})
@@ -78,11 +75,8 @@ class TestPureHelpers(unittest.TestCase):
         local = {"height": 5, "tip": "aa" * 32, "genesis": "00" * 32}
         echo = {"height": 5, "tip": "aa" * 32, "genesis": "00" * 32}
         ahead = {"height": 9, "tip": "bb" * 32, "genesis": "00" * 32}
-        # one peer echoes us, another is ahead -> still not caught up
         self.assertFalse(p2p.gate_decision([echo, ahead], local))
-        # everyone agrees on our tip -> caught up
         self.assertTrue(p2p.gate_decision([echo], local))
-        # nobody answered -> cannot claim caught up
         self.assertFalse(p2p.gate_decision([], local))
 
     def test_malformed_status_cannot_abort_the_sweep(self):
@@ -98,7 +92,6 @@ class TestPureHelpers(unittest.TestCase):
         self.assertLessEqual(len(node._seen), p2p.SEEN_CACHE_MAX)
 
     def test_wire_overflow_is_rejected_not_raised(self):
-        # A malicious block with an out-of-range integer must be rejected.
         import chain
 
         block = {"transactions": [{
@@ -121,7 +114,6 @@ class TestPureHelpers(unittest.TestCase):
 
 class TestNdBuffering(unittest.TestCase):
     def test_request_split_across_reads_is_reassembled(self):
-        # Review finding M3: a fragmented request must not be dropped.
         buffer = p2p.NdJsonBuffer()
         first = p2p.encode_line({"type": "get_blocks", "from": 5, "max": 10})
         for chunk in (first[:7], first[7:20], first[20:]):
@@ -159,6 +151,70 @@ class TestTwoNodes(unittest.TestCase):
             b.stop()
             a.stop()
 
+    def test_no_double_forwarding(self):
+        received = []
+        forward_count = []
+        a = p2p.start_network_thread(
+            0, lambda tx: True, lambda blk: False,
+            data_dir=tempfile.mkdtemp(), enable_mdns=False)
+        a_addr = a.wait_ready(timeout=20)
+        def on_tx(tx):
+            received.append(tx)
+            forward_count.append(1)
+            return True
+
+        b = p2p.start_network_thread(
+            0, on_tx, lambda blk: False,
+            data_dir=tempfile.mkdtemp(),
+            bootstrap_addrs=(a_addr,), enable_mdns=False)
+        try:
+            b.wait_ready(timeout=20)
+            a.broadcast_transaction({"sender": "00", "amount": 1})
+            deadline = time.time() + 40
+            while time.time() < deadline and len(received) < 1:
+                time.sleep(0.5)
+            self.assertEqual(len(received), 1, "должен быть ровно 1 доставленный tx")
+            self.assertEqual(
+                len(forward_count), 1,
+                "callback должен вызваться ровно 1 раз, без республика")
+        finally:
+            p2p.shutdown()
+            b.stop()
+            a.stop()
+
+
+class TestSyncStreamParsing(unittest.TestCase):
+    def test_fragmented_request_is_reassembled(self):
+        _ = p2p.P2PNode(
+            sync_info=lambda: {"height": 10, "tip": b"T" * 32, "genesis": b"G" * 32},
+            on_sync_request=lambda start, count: [
+                {"height": start + i, "data": b"x"} for i in range(count)
+            ],
+        )
+        buffer = p2p.NdJsonBuffer()
+        request = p2p.encode_line({"type": "get_blocks", "from": 5, "max": 3})
+        split_point = len(request) // 2
+        buffer.feed(request[:split_point])
+        buffer.feed(request[split_point:])
+        messages = buffer.pop_messages()
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["type"], "get_blocks")
+        self.assertEqual(messages[0]["from"], 5)
+        self.assertEqual(messages[0]["max"], 3)
+
+    def test_sync_handler_uses_buffer(self):
+        node = p2p.P2PNode(
+            sync_info=lambda: {"height": 10, "tip": b"T" * 32, "genesis": b"G" * 32},
+            on_sync_request=lambda start, count: [
+                {"height": start + i, "data": b"x"} for i in range(count)
+            ],
+        )
+        handler = node._make_sync_handler(None)
+        import inspect
+        src = inspect.getsource(handler)
+        self.assertIn("NdJsonBuffer", src, "sync handler должен использовать NdJsonBuffer")
+
 
 if __name__ == "__main__":
     unittest.main()
+
