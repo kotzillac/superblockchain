@@ -92,10 +92,10 @@ async def _serve(port: int, data_dir: str, enable_mdns: bool) -> None:
             # Rendezvous service for peer discovery
             serve_rendezvous(host)
 
-            # GossipSub router for tx/block propagation
+            # GossipSub router for tx/block propagation — aggressive peering
             router = gossipsub.GossipSub(protocols=GOSSIP_PROTOCOLS,  # type: ignore[arg-type]
-                                         degree=6, degree_low=4, degree_high=12,
-                                         heartbeat_interval=2)
+                                         degree=8, degree_low=6, degree_high=16,
+                                         heartbeat_interval=1)
             ps = pubsub.Pubsub(host=host, router=router)
 
             async with background_trio_service(ps):
