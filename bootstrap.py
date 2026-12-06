@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Bootstrap + rendezvous server for a Dochacoin network.
+"""Bootstrap + rendezvous + GossipSub node for a Dochacoin network.
 
-One process plays both roles: it is the first peer a new node connects to
-(``--bootstrap <multiaddr>``) and the rendezvous server where every node
-registers under ``NAMESPACE`` so fresh nodes can find their peers.
+One process plays three roles:
+  1. Bootstrap peer (``--bootstrap <multiaddr>``) — first contact for new nodes
+  2. Rendezvous server — nodes register under ``NAMESPACE`` to discover peers
+  3. GossipSub peer — participates in tx/block propagation mesh
 
 Run::
 
@@ -26,6 +27,8 @@ import sys
 import trio
 from libp2p import FileSystemKeyStore, new_host
 from libp2p.discovery.rendezvous import RendezvousService
+from libp2p.pubsub import gossipsub, pubsub
+from libp2p.tools.anyio_service import background_trio_service
 from multiaddr import Multiaddr
 
 import logs
@@ -34,6 +37,11 @@ log = logging.getLogger("dochacoin.bootstrap")
 
 NAMESPACE = "/dochacoin/1"
 DEFAULT_PORT = 4001
+
+# GossipSub protocol versions — match p2p.py
+GOSSIP_PROTOCOLS = ["/meshsub/1.2.0", "/meshsub/1.1.0", "/meshsub/1.0.0"]
+TOPIC_TX = "dochacoin/tx"
+TOPIC_BLOCK = "dochacoin/block"
 
 
 def lan_ip() -> str:
@@ -81,11 +89,25 @@ async def _serve(port: int, data_dir: str, enable_mdns: bool) -> None:
     host = build_host(port, data_dir, enable_mdns)
     try:
         async with host.run([Multiaddr(f"/ip4/0.0.0.0/tcp/{port}")]):
+            # Rendezvous service for peer discovery
             serve_rendezvous(host)
-            print(format_addr(host, port), flush=True)
-            with trio.open_signal_receiver(signal.SIGINT) as signals:
-                await signals.__anext__()
-            log.info("shutting down bootstrap server")
+
+            # GossipSub router for tx/block propagation
+            router = gossipsub.GossipSub(protocols=GOSSIP_PROTOCOLS,  # type: ignore[arg-type]
+                                         degree=6, degree_low=4, degree_high=12,
+                                         heartbeat_interval=2)
+            ps = pubsub.Pubsub(host=host, router=router)
+
+            async with background_trio_service(ps):
+                await ps.subscribe(TOPIC_TX)
+                await ps.subscribe(TOPIC_BLOCK)
+                log.info("[*] Bootstrap node %s listening on %s (GossipSub + rendezvous)",
+                         host.get_id(), host.get_addrs())
+
+                print(format_addr(host, port), flush=True)
+                with trio.open_signal_receiver(signal.SIGINT) as signals:
+                    await signals.__anext__()
+                log.info("shutting down bootstrap server")
     finally:
         await host.close()
 
@@ -96,7 +118,8 @@ def run(port: int = DEFAULT_PORT, data_dir: str = ".",
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Dochacoin bootstrap + rendezvous server")
+    parser = argparse.ArgumentParser(
+        description="Dochacoin bootstrap + rendezvous + GossipSub node")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--data-dir", default=".")
     parser.add_argument("--no-mdns", action="store_true")
