@@ -43,6 +43,9 @@ GOSSIP_PROTOCOLS = ["/meshsub/1.2.0", "/meshsub/1.1.0", "/meshsub/1.0.0"]
 KAD_PROTOCOL_PREFIX = "/dochacoin/kad"
 
 MAX_SYNC_BATCH = 128
+# Mirrors chain.MAX_REORG_DEPTH: a fork deeper than this is never adopted,
+# so there is no point pulling its blocks.  p2p cannot import chain.
+MAX_REORG_DEPTH = 64
 DISCOVER_INTERVAL = 10.0      # was 30s — discover peers more aggressively
 PEER_SWEEP_INTERVAL = 30.0    # was 60s — sweep peers more often
 SYNC_GATE_TIMEOUT = 30.0
@@ -53,6 +56,24 @@ SYNC_IO_TIMEOUT = 20.0       # one stream exchange must not hang sync forever
 MAX_CATCH_UP_ROUNDS = 64     # batches per sweep; keeps a late node catching up
 SYNC_RETRY_INTERVAL = 3.0    # was 5s — retry sync faster while behind
 ZERO32 = b"\x00" * 32
+
+# Peer scoring configuration
+PEER_SCORE_DECAY_HALFLIFE = 3600.0  # 1 hour half-life for score decay
+PEER_BAN_THRESHOLD = -1000          # Score below this = banned
+PEER_BAN_DURATION = 3600.0          # Initial ban duration: 1 hour
+PEER_MAX_BAN_DURATION = 86400.0     # Max ban duration: 24 hours
+PEER_BAN_BACKOFF_FACTOR = 2.0       # Exponential backoff for repeat bans
+
+# Score adjustments
+SCORE_VALID_BLOCK = 10
+SCORE_INVALID_BLOCK = -100
+SCORE_VALID_TX = 1
+SCORE_INVALID_TX = -10
+SCORE_USEFUL_SYNC = 5
+SCORE_USELESS_SYNC = -5
+SCORE_SYNC_TIMEOUT = -20
+SCORE_GOOD_STATUS = 2
+SCORE_BAD_STATUS = -10
 
 
 # ---------------------------------------------------------------------------
@@ -167,15 +188,35 @@ def is_caught_up(remote_status: dict, local_status: dict) -> bool:
 
 
 def sync_plan_for_peer(remote_status: dict, local_status: dict) -> tuple[int, int] | None:
-    """Like :func:`sync_plan`, but refuses a peer on a different network.
+    """Blocks to pull from a peer, or None when there is nothing to do.
 
     The wire carries hex strings while a local snapshot carries bytes, so
     both sides are normalized before comparing.
+
+    Besides the ordinary "peer is taller" case, a peer whose chain looks
+    heavier — same height with another tip, or lower with more cumulative
+    work — gets the tail of its branch.  Those blocks are stored as
+    side-branch blocks and win only through fork choice.
     """
     if _hex(remote_status.get("genesis")) != _hex(local_status.get("genesis")):
         return None
-    return sync_plan(safe_height(local_status), safe_height(remote_status),
-                     MAX_SYNC_BATCH)
+    remote_height = safe_height(remote_status)
+    local_height = safe_height(local_status)
+    if remote_height > local_height:
+        return sync_plan(local_height, remote_height, MAX_SYNC_BATCH)
+    if remote_height <= 0 or remote_height < local_height - MAX_REORG_DEPTH:
+        return None
+    if _hex(remote_status.get("tip")) == _hex(local_status.get("tip")):
+        return None
+    remote_work = remote_status.get("weight")
+    local_work = local_status.get("weight")
+    if remote_height < local_height:
+        if not isinstance(remote_work, int) or not isinstance(local_work, int):
+            return None
+        if remote_work <= local_work:
+            return None
+    start = max(1, remote_height - MAX_SYNC_BATCH + 1)
+    return start, remote_height - start + 1
 
 
 def lan_ip() -> str:
@@ -222,6 +263,12 @@ class P2PNode:
         self._error: BaseException | None = None
         self._seen: dict[bytes, float] = {}
 
+        # Peer scoring system
+        self._peer_scores: dict[str, float] = {}      # peer_id -> score
+        self._peer_last_update: dict[str, float] = {} # peer_id -> last update time
+        self._peer_banned_until: dict[str, float] = {} # peer_id -> ban expiry time
+        self._peer_ban_count: dict[str, int] = {}      # peer_id -> number of bans
+
     # -- lifecycle ---------------------------------------------------------
 
     def start(self) -> P2PNode:
@@ -261,9 +308,13 @@ class P2PNode:
 
     def status(self) -> dict:
         with self._lock:
+            now = time.monotonic()
+            peer_scores = {pid: self._decay_score(pid, now)
+                           for pid in self._peer_scores}
             return {"peer_id": self._peer_id,
                     "addrs": [str(a) for a in self._addrs],
-                    "peers": sorted(self._peers)}
+                    "peers": sorted(self._peers),
+                    "peer_scores": peer_scores}
 
     def peers(self) -> list[str]:
         with self._lock:
@@ -280,6 +331,107 @@ class P2PNode:
             peers = len(self._peers)
         return {"synced": self._synced.is_set(), "height": height, "peers": peers}
 
+    # -- peer scoring --------------------------------------------------------
+
+    def _decay_score(self, peer_id: str, now: float) -> float:
+        """Apply time decay to a peer's score."""
+        last = self._peer_last_update.get(peer_id, now)
+        elapsed = now - last
+        if elapsed <= 0:
+            return self._peer_scores.get(peer_id, 0.0)
+        # Exponential decay: score * 0.5^(elapsed / halflife)
+        decay_factor = 0.5 ** (elapsed / PEER_SCORE_DECAY_HALFLIFE)
+        return self._peer_scores.get(peer_id, 0.0) * decay_factor
+
+    def _update_peer_score(self, peer_id: str, delta: float) -> float:
+        """Update a peer's score with decay applied."""
+        now = time.monotonic()
+        with self._lock:
+            # Apply decay first
+            current = self._decay_score(peer_id, now)
+            new_score = current + delta
+            self._peer_scores[peer_id] = new_score
+            self._peer_last_update[peer_id] = now
+
+            # Check for ban
+            if new_score <= PEER_BAN_THRESHOLD and peer_id not in self._peer_banned_until:
+                self._ban_peer(peer_id, now)
+
+            return new_score
+
+    def _ban_peer(self, peer_id: str, now: float) -> None:
+        """Ban a peer with exponential backoff."""
+        ban_count = self._peer_ban_count.get(peer_id, 0) + 1
+        self._peer_ban_count[peer_id] = ban_count
+        duration = min(
+            PEER_BAN_DURATION * (PEER_BAN_BACKOFF_FACTOR ** (ban_count - 1)),
+            PEER_MAX_BAN_DURATION
+        )
+        self._peer_banned_until[peer_id] = now + duration
+        log.warning("Banned peer %s for %.0fs (ban #%d, score: %.1f)",
+                    peer_id[:12], duration, ban_count, self._peer_scores.get(peer_id, 0.0))
+
+    def is_peer_banned(self, peer_id: str) -> bool:
+        """Check if a peer is currently banned."""
+        now = time.monotonic()
+        with self._lock:
+            banned_until = self._peer_banned_until.get(peer_id, 0)
+            if banned_until > now:
+                return True
+            elif banned_until > 0:
+                # Ban expired, clean up
+                del self._peer_banned_until[peer_id]
+            return False
+
+    def adjust_peer_score(self, peer_id: str, delta: float) -> float:
+        """Public method to adjust a peer's score (thread-safe)."""
+        return self._update_peer_score(peer_id, delta)
+
+    def get_peer_score(self, peer_id: str) -> float:
+        """Get a peer's current score with decay applied."""
+        now = time.monotonic()
+        with self._lock:
+            return self._decay_score(peer_id, now)
+
+    def get_all_peer_scores(self) -> dict[str, float]:
+        """Get all peer scores with decay applied."""
+        now = time.monotonic()
+        with self._lock:
+            return {pid: self._decay_score(pid, now) for pid in self._peer_scores}
+
+    def get_peer_metrics(self) -> dict:
+        """Get peer scoring metrics for monitoring."""
+        now = time.monotonic()
+        with self._lock:
+            scores = {pid: self._decay_score(pid, now)
+                      for pid in self._peer_scores}
+            banned = {pid: expiry for pid, expiry in self._peer_banned_until.items()
+                      if expiry > now}
+            return {
+                "scores": scores,
+                "banned": banned,
+                "ban_counts": dict(self._peer_ban_count),
+            }
+
+    def _cleanup_stale_peer_scores(self) -> None:
+        """Remove stale peer score entries (no update for >24h)."""
+        now = time.monotonic()
+        stale_threshold = 86400.0  # 24 hours
+        with self._lock:
+            # Check bans without acquiring lock again
+            banned = {pid for pid, expiry in self._peer_banned_until.items() if expiry > now}
+            stale_peers = [
+                pid for pid, last in self._peer_last_update.items()
+                if now - last > stale_threshold and pid not in banned
+            ]
+            for pid in stale_peers:
+                self._peer_scores.pop(pid, None)
+                self._peer_last_update.pop(pid, None)
+                self._peer_banned_until.pop(pid, None)
+                self._peer_ban_count.pop(pid, None)
+            if stale_peers:
+                log.debug("[peer-score] Cleaned up %d stale peer entries", len(stale_peers))
+
     def broadcast_transaction(self, tx_data: dict) -> None:
         self._outbound.put((TOPIC_TX, tx_data))
 
@@ -291,7 +443,8 @@ class P2PNode:
         if request.get("type") == "status":
             info = self._local_status()
             return {"type": "status", "height": info["height"],
-                    "tip": _hex(info["tip"]), "genesis": _hex(info["genesis"])}
+                    "tip": _hex(info["tip"]), "genesis": _hex(info["genesis"]),
+                    "weight": int(info.get("weight", 0))}
         if request.get("type") == "get_blocks":
             if self.on_sync_request is None:
                 return [{"type": "done"}]
@@ -313,7 +466,8 @@ class P2PNode:
             return {"height": -1, "tip": ZERO32, "genesis": ZERO32}
         return {"height": int(info.get("height", -1)),
                 "tip": info.get("tip", ZERO32),
-                "genesis": info.get("genesis", ZERO32)}
+                "genesis": info.get("genesis", ZERO32),
+                "weight": info.get("weight", 0)}
 
     # -- trio main ---------------------------------------------------------
 
@@ -419,8 +573,20 @@ class P2PNode:
                 continue
             if self._already_seen(bytes(msg.data)):
                 continue
+            peer_id = str(msg.from_id)
             try:
-                callback(data)
+                result = callback(data)
+                # Score the peer based on callback result
+                if callback is self.on_block_received:
+                    if result:
+                        self.adjust_peer_score(peer_id, SCORE_VALID_BLOCK)
+                    else:
+                        self.adjust_peer_score(peer_id, SCORE_INVALID_BLOCK)
+                elif callback is self.on_tx_received:
+                    if result:
+                        self.adjust_peer_score(peer_id, SCORE_VALID_TX)
+                    else:
+                        self.adjust_peer_score(peer_id, SCORE_INVALID_TX)
             except Exception:
                 log.exception("topic callback failed")
                 continue
@@ -451,6 +617,9 @@ class P2PNode:
             try:
                 info = _peer_info(addr)
                 if info is None or info.peer_id == host.get_id():
+                    continue
+                if self.is_peer_banned(str(info.peer_id)):
+                    log.debug("Skipping banned bootstrap peer %s", info.peer_id)
                     continue
                 await host.connect(info)
                 log.info("[*] connected to bootstrap peer %s", info.peer_id)
@@ -487,6 +656,9 @@ class P2PNode:
                     peers, _ = await client.discover(NS)
                     for info in peers:
                         if info.peer_id == host.get_id():
+                            continue
+                        if self.is_peer_banned(str(info.peer_id)):
+                            log.debug("Skipping banned peer %s in discovery", info.peer_id)
                             continue
                         try:
                             await host.connect(info)
@@ -535,6 +707,8 @@ class P2PNode:
                 await self._catch_up(host)
             except Exception:
                 log.warning("sync iteration failed", exc_info=True)
+            # Clean up stale peer scores periodically
+            self._cleanup_stale_peer_scores()
             interval = (PEER_SWEEP_INTERVAL if self._synced.is_set()
                         else SYNC_RETRY_INTERVAL)
             await trio.sleep(interval)
@@ -594,11 +768,16 @@ class P2PNode:
         for line in raw.split(b"\n"):
             msg = decode_line(line)
             if msg and msg.get("type") == "status":
+                # Good status response
+                self.adjust_peer_score(str(peer), SCORE_GOOD_STATUS)
                 return msg
+        # Bad status response
+        self.adjust_peer_score(str(peer), SCORE_BAD_STATUS)
         raise ValueError("no status reply")
 
     async def _fetch_blocks(self, host, peer, start: int, count: int) -> None:
         stream = await host.new_stream(peer, [SYNC_PROTOCOL])
+        blocks_received = 0
         try:
             await stream.write(encode_line({"type": "get_blocks", "from": start,
                                             "max": count}))
@@ -615,8 +794,17 @@ class P2PNode:
                         continue
                     if msg.get("type") == "block" and self.on_block_received is not None:
                         self.on_block_received(msg.get("block", {}))
+                        blocks_received += 1
                     elif msg.get("type") == "done":
+                        # Score based on whether we got useful blocks
+                        if blocks_received > 0:
+                            self.adjust_peer_score(str(peer), SCORE_USEFUL_SYNC)
+                        else:
+                            self.adjust_peer_score(str(peer), SCORE_USELESS_SYNC)
                         return
+        except Exception:
+            self.adjust_peer_score(str(peer), SCORE_SYNC_TIMEOUT)
+            raise
         finally:
             with contextlib.suppress(Exception):
                 await stream.close()
@@ -743,3 +931,24 @@ def get_sync_state() -> dict:
     if _node is None:
         return {"synced": True, "height": -1}
     return _node.sync_state()
+
+
+def get_peer_scores() -> dict[str, float]:
+    """Get all peer scores with decay applied."""
+    if _node is None:
+        return {}
+    return _node.get_all_peer_scores()
+
+
+def get_peer_metrics() -> dict:
+    """Get detailed peer scoring metrics."""
+    if _node is None:
+        return {"scores": {}, "banned": {}, "ban_counts": {}}
+    return _node.get_peer_metrics()
+
+
+def adjust_peer_score(peer_id: str, delta: float) -> float:
+    """Adjust a peer's score manually."""
+    if _node is None:
+        return 0.0
+    return _node.adjust_peer_score(peer_id, delta)

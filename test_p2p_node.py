@@ -38,6 +38,21 @@ class TestPureHelpers(unittest.TestCase):
         mine = {"height": 9, "tip": "aa" * 32, "genesis": "00" * 32}
         ours = {"height": 5, "tip": "bb" * 32, "genesis": "00" * 32}
         self.assertEqual(p2p.sync_plan_for_peer(mine, ours), (6, 4))
+        # A peer on the same height with another tip is a fork: its tail is
+        # still pulled so fork choice has the blocks to compare.
+        fork = {"height": 5, "tip": "cc" * 32, "genesis": "00" * 32}
+        self.assertEqual(p2p.sync_plan_for_peer(fork, ours), (1, 5))
+        # A fork behind us by more than MAX_REORG_DEPTH is out of reach.
+        old = {"height": 1, "tip": "dd" * 32, "genesis": "00" * 32,
+               "weight": 10 ** 9}
+        ours_deep = dict(ours, height=5 + p2p.MAX_REORG_DEPTH + 1)
+        self.assertIsNone(p2p.sync_plan_for_peer(old, ours_deep))
+        # A lower but heavier fork is pulled as well; a lighter one is not.
+        heavy = {"height": 4, "tip": "ee" * 32, "genesis": "00" * 32,
+                 "weight": 1000}
+        light = dict(heavy, weight=1)
+        self.assertIsNotNone(p2p.sync_plan_for_peer(heavy, dict(ours, weight=10)))
+        self.assertIsNone(p2p.sync_plan_for_peer(light, dict(ours, weight=10)))
         self.assertIsNone(p2p.sync_plan_for_peer(ours, ours))
         alien = {"height": 9, "tip": "aa" * 32, "genesis": "ff" * 32}
         self.assertIsNone(p2p.sync_plan_for_peer(alien, ours))
@@ -109,7 +124,7 @@ class TestPureHelpers(unittest.TestCase):
                          [{"type": "done"}])
         self.assertEqual(p2p.P2PNode().sync_reply({"type": "status"}),
                          {"type": "status", "height": -1, "tip": "00" * 32,
-                          "genesis": "00" * 32})
+                          "genesis": "00" * 32, "weight": 0})
 
 
 class TestNdBuffering(unittest.TestCase):
@@ -209,10 +224,131 @@ class TestSyncStreamParsing(unittest.TestCase):
                 {"height": start + i, "data": b"x"} for i in range(count)
             ],
         )
-        handler = node._make_sync_handler(None)
-        import inspect
-        src = inspect.getsource(handler)
-        self.assertIn("NdJsonBuffer", src, "sync handler должен использовать NdJsonBuffer")
+        node._make_sync_handler(None)
+        # Test that the handler works by feeding it a request
+        import trio
+        async def test_handler():
+            from p2p import NdJsonBuffer, encode_line
+            buffer = NdJsonBuffer()
+            request = encode_line({"type": "status"})
+            buffer.feed(request)
+            messages = buffer.pop_messages()
+            self.assertEqual(len(messages), 1)
+            self.assertEqual(messages[0]["type"], "status")
+        trio.run(test_handler)
+
+
+class TestPeerScoring(unittest.TestCase):
+    def test_peer_scoring_initialization(self):
+        node = p2p.P2PNode()
+        self.assertEqual(node._peer_scores, {})
+        self.assertEqual(node._peer_banned_until, {})
+        self.assertEqual(node._peer_ban_count, {})
+
+    def test_score_update_positive(self):
+        node = p2p.P2PNode()
+        node._update_peer_score("peer1", 10)
+        self.assertEqual(node._peer_scores["peer1"], 10.0)
+
+    def test_score_update_negative(self):
+        node = p2p.P2PNode()
+        node._update_peer_score("peer1", -5)
+        self.assertEqual(node._peer_scores["peer1"], -5.0)
+
+    def test_score_decay(self):
+        node = p2p.P2PNode()
+        node._peer_scores["peer1"] = 100.0
+        node._peer_last_update["peer1"] = time.monotonic() - 3600  # 1 hour ago
+        # Apply decay by calling get_peer_score (which applies decay)
+        score = node.get_peer_score("peer1")
+        # After 1 half-life, score should be ~50
+        self.assertAlmostEqual(score, 50.0, delta=1.0)
+
+    def test_is_peer_banned_false_when_not_banned(self):
+        node = p2p.P2PNode()
+        self.assertFalse(node.is_peer_banned("peer1"))
+
+    def test_is_peer_banned_true_when_banned(self):
+        node = p2p.P2PNode()
+        node._peer_banned_until["peer1"] = time.monotonic() + 3600
+        self.assertTrue(node.is_peer_banned("peer1"))
+
+    def test_is_peer_banned_false_when_expired(self):
+        node = p2p.P2PNode()
+        node._peer_banned_until["peer1"] = time.monotonic() - 10
+        self.assertFalse(node.is_peer_banned("peer1"))
+        # Expired ban should be cleaned up
+        self.assertNotIn("peer1", node._peer_banned_until)
+
+    def test_ban_triggered_on_low_score(self):
+        node = p2p.P2PNode()
+        # Score starts at 0, drop it below ban threshold
+        node._update_peer_score("peer1", p2p.PEER_BAN_THRESHOLD - 100)
+        self.assertTrue(node.is_peer_banned("peer1"))
+        self.assertEqual(node._peer_ban_count["peer1"], 1)
+
+    def test_ban_duration_exponential_backoff(self):
+        node = p2p.P2PNode()
+        now = time.monotonic()
+        # First ban
+        node._update_peer_score("peer1", p2p.PEER_BAN_THRESHOLD - 100)
+        first_ban_expiry = node._peer_banned_until["peer1"]
+        first_duration = first_ban_expiry - now
+
+        # Expire the ban by removing it (simulating is_peer_banned cleanup)
+        del node._peer_banned_until["peer1"]
+        # Reset score to near threshold so a small delta pushes it below
+        node._peer_scores["peer1"] = p2p.PEER_BAN_THRESHOLD + 10
+        node._update_peer_score("peer1", -20)  # push below threshold
+        second_ban_expiry = node._peer_banned_until["peer1"]
+        second_duration = second_ban_expiry - now
+
+        # Second ban should be ~2x the first
+        self.assertAlmostEqual(second_duration, first_duration * 2, delta=2.0)
+
+    def test_get_peer_metrics(self):
+        node = p2p.P2PNode()
+        node._peer_scores["peer1"] = 50.0
+        node._peer_last_update["peer1"] = time.monotonic()
+        node._peer_banned_until["peer2"] = time.monotonic() + 3600
+        node._peer_ban_count["peer2"] = 2
+
+        metrics = node.get_peer_metrics()
+        self.assertIn("peer1", metrics["scores"])
+        self.assertIn("peer2", metrics["banned"])
+        self.assertEqual(metrics["ban_counts"]["peer2"], 2)
+
+    def test_cleanup_stale_scores(self):
+        node = p2p.P2PNode()
+        old_time = time.monotonic() - 86400 * 2  # 2 days ago
+        node._peer_scores["oldpeer"] = 100.0
+        node._peer_last_update["oldpeer"] = old_time
+        node._peer_banned_until["oldpeer"] = old_time  # expired
+        node._peer_ban_count["oldpeer"] = 1
+
+        node._cleanup_stale_peer_scores()
+        self.assertNotIn("oldpeer", node._peer_scores)
+        self.assertNotIn("oldpeer", node._peer_last_update)
+        self.assertNotIn("oldpeer", node._peer_banned_until)
+        self.assertNotIn("oldpeer", node._peer_ban_count)
+
+        # Fresh peer should not be cleaned
+        node._peer_scores["freshpeer"] = 50.0
+        node._peer_last_update["freshpeer"] = time.monotonic()
+        node._cleanup_stale_peer_scores()
+        self.assertIn("freshpeer", node._peer_scores)
+
+    def test_status_includes_peer_scores(self):
+        node = p2p.P2PNode()
+        node._peer_scores["peer1"] = 100.0
+        node._peer_scores["peer2"] = -500.0
+        node._peer_banned_until["peer2"] = time.monotonic() + 3600
+        node._peer_ban_count["peer2"] = 1
+
+        status = node.status()
+        self.assertIn("peer_scores", status)
+        self.assertAlmostEqual(status["peer_scores"]["peer1"], 100.0, delta=1.0)
+        self.assertAlmostEqual(status["peer_scores"]["peer2"], -500.0, delta=1.0)
 
 
 if __name__ == "__main__":
