@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import secrets
 from dataclasses import dataclass
 
 import blake3
@@ -24,6 +25,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 
 ADDRESS_PREFIX = b"dochacoin:address:"
 
@@ -131,3 +134,15 @@ class Wallet:
         )
         return cls(public_key=public, address=address_from_pubkey(public),
                    _private_key=private)
+
+    # Encrypted keystore methods (delegate to keystore module)
+    def save_encrypted(self, path: str, password: bytes) -> None:
+        """Save wallet as encrypted keystore using AES-256-GCM + Argon2id."""
+        from keystore import save_encrypted_wallet
+        save_encrypted_wallet(self, path, password)
+
+    @classmethod
+    def load_encrypted(cls, path: str, password: bytes) -> Wallet:
+        """Load wallet from encrypted keystore."""
+        from keystore import load_encrypted_wallet
+        return load_encrypted_wallet(path, password)
