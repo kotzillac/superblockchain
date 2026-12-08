@@ -85,3 +85,7 @@ dvm.c
 blockchain.rocksdb/
 *.sst
 db/
+
+# keys
+*.key
+*.pem
