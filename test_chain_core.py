@@ -397,6 +397,11 @@ class TestChain(unittest.TestCase):
         """Mine one block so the test wallet holds BLOCK_REWARD."""
         self.assertIsNotNone(chain.mine_once(miner=self.w.address))
 
+    def fund_enough_for_gas(self):
+        """Balance covering a gas=100_000 call: the fee is gas * gas_price."""
+        self.fund()
+        db.write_balance(self.w.address, 10 ** 9)
+
     def test_genesis_and_mine(self):
         chain.loadblockchain()
         genesis = chain.create_genesis()
@@ -410,8 +415,8 @@ class TestChain(unittest.TestCase):
         self.assertEqual(db.get_height(), 2)
         self.assertEqual(len(chain.mempool), 0)
 
-    def test_schema_is_three(self):
-        self.assertEqual(chain.SCHEMA, 3)
+    def test_schema_is_four(self):
+        self.assertEqual(chain.SCHEMA, 4)
         self.assertEqual(chain.MAX_TX_SIZE, 132 * 1024)
 
     def test_result_fields_roundtrip(self):
@@ -437,7 +442,7 @@ class TestChain(unittest.TestCase):
     def test_execute_block_returns_call_results(self):
         chain.loadblockchain()
         chain.create_genesis()
-        self.fund()
+        self.fund_enough_for_gas()
         code = sc.assemble(
             sc.addi(sc.A0, sc.ZERO, sc.SYS_SSTORE),
             sc.addi(sc.A1, sc.ZERO, 0),
@@ -459,16 +464,16 @@ class TestChain(unittest.TestCase):
         self.assertIsNotNone(result)
         results = result[3]
         self.assertEqual(len(results), 3)
-        self.assertEqual(results[0], (0, deploy.gas, b""))
+        self.assertEqual(results[0], (0, deploy.gas, b"", []))
         self.assertEqual(results[1][0], 0)                 # success
         self.assertEqual(results[1][2], (7).to_bytes(8, "big"))
         self.assertLessEqual(results[1][1], call.gas)
-        self.assertEqual(results[2], (0, transfer.gas, b""))
+        self.assertEqual(results[2], (0, transfer.gas, b"", []))
 
     def test_mined_block_carries_call_result(self):
         chain.loadblockchain()
         chain.create_genesis()
-        self.fund()
+        self.fund_enough_for_gas()
         code = sc.assemble(
             sc.addi(sc.A1, sc.ZERO, 7),
             sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
@@ -491,7 +496,7 @@ class TestChain(unittest.TestCase):
     def test_block_with_tampered_result_is_rejected(self):
         chain.loadblockchain()
         chain.create_genesis()
-        self.fund()
+        self.fund_enough_for_gas()
         code = sc.assemble(
             sc.addi(sc.A1, sc.ZERO, 7),
             sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
@@ -532,7 +537,7 @@ class TestChain(unittest.TestCase):
         # add_block and reject a forged result even when called alone.
         chain.loadblockchain()
         chain.create_genesis()
-        self.fund()
+        self.fund_enough_for_gas()
         code = sc.assemble(
             sc.addi(sc.A1, sc.ZERO, 7),
             sc.addi(sc.A0, sc.ZERO, sc.SYS_RETURN),
@@ -598,7 +603,7 @@ class TestChain(unittest.TestCase):
     def test_contract_deploy_and_call_in_block(self):
         chain.loadblockchain()
         chain.create_genesis()
-        self.fund()
+        self.fund_enough_for_gas()
         code = counter_code()
         deploy = self.signed_tx(b"\x00" * 20, 0, kind=1, data=code)
         self.assertTrue(chain.add_transaction(deploy))
@@ -610,6 +615,117 @@ class TestChain(unittest.TestCase):
         self.assertIsNotNone(chain.mine_once(miner=self.w.address))
         key = sc.storage_key(address, 0)
         self.assertEqual(db.read_raw(key), 1)
+
+
+class TestReorg(unittest.TestCase):
+    """Fork choice by cumulative work and the rollback it needs."""
+
+    def setUp(self):
+        db.close()
+        db.DB_PATH = tempfile.mkdtemp(prefix="dochacoin-reorg-")
+        chain.blockchain.clear()
+        chain.mempool.clear()
+        chain._orphans.clear()
+        chain.loadblockchain()
+        chain.create_genesis()
+        self.w = identity.Wallet.load(os.path.join(tempfile.mkdtemp(), "w.pem"))
+
+    def tearDown(self):
+        db.close()
+
+    def _block(self, parent, nonce, code=None):
+        """A mined block on ``parent``; deploys ``code`` when given."""
+        txs = []
+        if code is not None:
+            tx = chain.Transaction(
+                self.w.address, b"\x00" * 20, 0, kind=1, data=code,
+                nonce=nonce, pubkey=self.w.public_key).signed(self.w)
+            txs.append(tx)
+        target = chain.compute_target(parent.height + 1, parent)
+        block = chain.Block(
+            transactions=txs,
+            previous_hash=parent.hash(),
+            target=target,
+            timestamp=parent.timestamp + 1 + nonce,
+            height=parent.height + 1,
+            miner=self.w.address,
+            cumulative_weight=parent.cumulative_weight + chain.block_weight(target),
+        )
+        chain.mine_block(block)
+        return block
+
+    def test_block_weight_is_inverse_target(self):
+        top = chain.INITIAL_TARGET
+        self.assertEqual(chain.block_weight(top // 2), 512)
+        self.assertEqual(chain.block_weight(1 << 4), 1 << 252)
+
+    def test_deeper_fork_replaces_tip(self):
+        genesis = chain.blockchain[0]
+        a1 = self._block(genesis, 0)
+        a2 = self._block(a1, 0)
+        self.assertTrue(chain.add_block(a1))
+        self.assertTrue(chain.add_block(a2))
+        code = sc.assemble(sc.addi(sc.A1, sc.ZERO, 1), sc.halt())
+        # Equal-height branches always weigh the same (the target follows
+        # the height), so the fork has to be longer to win.
+        b1 = self._block(genesis, 0, code=code)
+        b2 = self._block(b1, 1, code=code + b"\x00")
+        b3 = self._block(b2, 2, code=code + b"\x01")
+        # Side blocks arrive in order (as the sync protocol sends them) and
+        # are kept aside; the last one tips the fork choice.
+        self.assertFalse(chain.add_block(b1))
+        self.assertFalse(chain.add_block(b2))
+        self.assertTrue(chain.add_block(b3))
+        self.assertEqual(chain.blockchain[-1].hash(), b3.hash())
+        self.assertEqual(len(chain.blockchain), 4)
+        self.assertEqual(db.get_height(), 3)
+        self.assertEqual(db.get_tip_hash(), b3.hash())
+        # State was rebuilt from the new branch: its deploys are stored.
+        self.assertEqual(db.read_code(sc.contract_address(code + b"\x01")),
+                         code + b"\x01")
+
+    def test_shorter_fork_leaves_tip_alone(self):
+        genesis = chain.blockchain[0]
+        a1 = self._block(genesis, 0)
+        a2 = self._block(a1, 0)
+        self.assertTrue(chain.add_block(a1))
+        self.assertTrue(chain.add_block(a2))
+        code = sc.assemble(sc.addi(sc.A1, sc.ZERO, 2), sc.halt())
+        b1 = self._block(a1, 0, code=code)
+        self.assertFalse(chain.add_block(b1))
+        self.assertEqual(chain.blockchain[-1].hash(), a2.hash())
+
+    def test_equal_weight_fork_does_not_replace_tip(self):
+        genesis = chain.blockchain[0]
+        a1 = self._block(genesis, 0)
+        self.assertTrue(chain.add_block(a1))
+        code = sc.assemble(sc.addi(sc.A1, sc.ZERO, 3), sc.halt())
+        b1 = self._block(genesis, 0, code=code)
+        self.assertNotEqual(a1.hash(), b1.hash())
+        self.assertFalse(chain.add_block(b1))
+        self.assertEqual(chain.blockchain[-1].hash(), a1.hash())
+
+    def test_no_reorg_deeper_than_limit(self):
+        limit = 2
+        old_limit = chain.MAX_REORG_DEPTH
+        chain.MAX_REORG_DEPTH = limit
+        try:
+            genesis = chain.blockchain[0]
+            parent = genesis
+            for index in range(limit + 1):
+                block = self._block(parent, index)
+                self.assertTrue(chain.add_block(block))
+                parent = block
+            # A longer fork from genesis would roll back more blocks than
+            # the limit allows, so the main tip stays.
+            fork = self._block(genesis, 10, code=b"")
+            for index in range(limit + 1):
+                fork = self._block(fork, 10 + index, code=bytes([index + 2]))
+            old_tip = chain.blockchain[-1].hash()
+            self.assertFalse(chain.add_block(fork))
+            self.assertEqual(chain.blockchain[-1].hash(), old_tip)
+        finally:
+            chain.MAX_REORG_DEPTH = old_limit
 
 
 if __name__ == "__main__":

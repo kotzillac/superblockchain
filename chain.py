@@ -311,6 +311,7 @@ class Block:
     merkle_root: bytes = ZERO_HASH
     height: int = 0
     miner: bytes = GENESIS_MINER
+    cumulative_weight: int = 0  # Sum of block weights from genesis to this block
 
     def header_bytes(self) -> bytes:
         return (
@@ -321,6 +322,7 @@ class Block:
             + int(self.target).to_bytes(32, "big")
             + int(self.height).to_bytes(8, "big")
             + bytes(self.miner).ljust(20, b"\x00")[:20]
+            + int(self.cumulative_weight).to_bytes(32, "big")
         )
 
     def hash(self) -> bytes:
@@ -336,7 +338,7 @@ class Block:
 
     @classmethod
     def deserialize(cls, raw: bytes) -> Block:
-        if len(raw) < 32 + 32 + 8 + 8 + 32 + 8 + 20 + 4:
+        if len(raw) < 32 + 32 + 8 + 8 + 32 + 8 + 20 + 32 + 4:
             raise ValueError("block too short")
         off = 0
         previous_hash = raw[off:off + 32]
@@ -353,6 +355,8 @@ class Block:
         off += 8
         miner = raw[off:off + 20]
         off += 20
+        cumulative_weight = int.from_bytes(raw[off:off + 32], "big")
+        off += 32
         count = int.from_bytes(raw[off:off + 4], "big")
         off += 4
         txs = []
@@ -363,7 +367,17 @@ class Block:
             off += 4
             txs.append(Transaction.deserialize(raw[off:off + tx_len]))
             off += tx_len
-        return cls(txs, previous_hash, nonce, target, timestamp, root, height, miner)
+        return cls(
+            txs,
+            previous_hash,
+            nonce,
+            target,
+            timestamp,
+            root,
+            height,
+            miner,
+            cumulative_weight,
+        )
 
     def to_dict(self) -> dict:
         return {
@@ -375,6 +389,7 @@ class Block:
             "merkle_root": self.merkle_root.hex(),
             "height": self.height,
             "miner": self.miner.hex(),
+            "cumulative_weight": self.cumulative_weight,
             "hash": self.hash().hex(),
         }
 
@@ -389,6 +404,7 @@ class Block:
             merkle_root=bytes.fromhex(d.get("merkle_root", "")) or ZERO_HASH,
             height=int(d.get("height", 0)),
             miner=bytes.fromhex(d.get("miner", "")) or GENESIS_MINER,
+            cumulative_weight=int(d.get("cumulative_weight", 0)),
         )
 
 
@@ -826,18 +842,33 @@ def _walk_back(head: Block, want: bytes, limit: int) -> list[Block] | None:
     return None if rest is None else [*rest, head]
 
 
+# Minimum difficulty ratio: fork's average block weight must be at least this
+# fraction of main chain's average block weight. This prevents low-difficulty
+# long-chain attacks where an attacker mines many easy blocks to accumulate weight.
+MIN_DIFFICULTY_RATIO = 0.1  # fork avg weight >= 10% of main chain avg weight
+
+# Maximum time drift for fork acceptance (30 days)
+MAX_FORK_TIME_DRIFT = 3600 * 24 * 30
+
+
 def _try_reorg(new_tip: Block) -> bool:
     """Run this block through fork choice; adopt its branch when it wins."""
     if not blockchain:
         return False
     main_tip = blockchain[-1]
-    if new_tip.height > main_tip.height + MAX_REORG_DEPTH:
-        log.debug("fork block %d is out of reach for a reorg", new_tip.height)
+
+    # Timestamp sanity check: fork timestamp must be close to main tip timestamp.
+    # This prevents accepting forks with wildly different timestamps and
+    # replaces the hard MAX_REORG_DEPTH limit with time-based protection.
+    if abs(new_tip.timestamp - main_tip.timestamp) > MAX_FORK_TIME_DRIFT:
+        log.debug("fork block %d timestamp out of acceptable range vs main tip", new_tip.height)
         return False
+
     branch = _walk_back(new_tip, ZERO_HASH, new_tip.height + 1)
     if not branch or branch[0].height != 1:
         log.debug("fork block %d does not reach the genesis", new_tip.height)
         return False          # the branch never connects to the known chain
+
     # Headers must chain; the transactions are checked by the replay in
     # ``_adopt_branch``, which executes them against the branch's own state
     # rather than against ours (a nonce may already be used on our branch).
@@ -845,21 +876,34 @@ def _try_reorg(new_tip: Block) -> bool:
         if not _validate_header(branch[index], branch[index - 1]):
             log.debug("fork block %d failed validation", branch[index].height)
             return False
+
     target = [blockchain[0], *branch]
     base = 1
     while (base < len(target) and base < len(blockchain)
            and blockchain[base].hash() == target[base].hash()):
         base += 1
-    dropped = len(blockchain) - base
-    if dropped > MAX_REORG_DEPTH:
-        log.debug("reorg of %d blocks exceeds MAX_REORG_DEPTH", dropped)
+
+    # O(1) fork choice using stored cumulative_weight
+    if new_tip.cumulative_weight <= main_tip.cumulative_weight:
+        return False  # equal or lower weight keeps incumbent branch
+
+    # Low-difficulty long-chain attack protection:
+    # Require fork's average block weight to be at least MIN_DIFFICULTY_RATIO
+    # of main chain's average block weight.
+    main_avg_weight = main_tip.cumulative_weight / len(blockchain)
+    fork_len = len(branch) + 1  # +1 for the fork point (genesis is shared)
+    fork_avg_weight = new_tip.cumulative_weight / fork_len
+    if fork_avg_weight < main_avg_weight * MIN_DIFFICULTY_RATIO:
+        log.warning("Rejecting low-difficulty fork attack: fork_avg=%.2f main_avg=%.2f ratio=%.4f",
+                    fork_avg_weight, main_avg_weight, fork_avg_weight / main_avg_weight)
         return False
-    if chain_weight(target) <= chain_weight(blockchain):
-        return False          # equal weight keeps the incumbent branch
+
     if not _adopt_branch(target):
         return False
+
+    dropped = len(blockchain) - base
     log.warning("reorg: dropped %d blocks, adopted a fork of weight %d",
-                dropped, chain_weight(target))
+                dropped, new_tip.cumulative_weight)
     return True
 
 
@@ -972,6 +1016,7 @@ def create_genesis() -> Block:
         timestamp=GENESIS_TIMESTAMP,
         height=0,
         miner=GENESIS_MINER,
+        cumulative_weight=block_weight(INITIAL_TARGET),
     )
     mine_block(block)
     db.commit_block(0, block.serialize(), block.hash())
@@ -1167,6 +1212,9 @@ def mine_once(miner: bytes = GENESIS_MINER) -> Block | None:
             timestamp=max(int(time.time()), (prev.timestamp + 1) if prev else 0),
             height=height,
             miner=bytes(miner).ljust(20, b"\x00")[:20],
+            cumulative_weight=(
+                prev.cumulative_weight + block_weight(compute_target(height, prev))
+            ) if prev else block_weight(INITIAL_TARGET),
         )
         applied = _execute_block(block)
         if applied is None:
@@ -1235,7 +1283,8 @@ def sync_info() -> dict:
 
 def _compute_genesis_hash() -> bytes:
     block = Block(transactions=[], previous_hash=ZERO_HASH, target=INITIAL_TARGET,
-                  timestamp=GENESIS_TIMESTAMP, height=0, miner=GENESIS_MINER)
+                  timestamp=GENESIS_TIMESTAMP, height=0, miner=GENESIS_MINER,
+                  cumulative_weight=block_weight(INITIAL_TARGET))
     return mine_block(block).hash()
 
 
