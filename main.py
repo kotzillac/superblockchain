@@ -78,7 +78,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             pass  # explicit command
         else:
             # No subcommand, default to node
-            argv = ["node"] + argv
+            argv = ["node", *argv]
     elif argv is None or not argv:
         # No args, default to node
         argv = ["node"]

@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from identity import Wallet
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
@@ -62,7 +65,7 @@ def derive_key(password: bytes, salt: bytes) -> bytes:
     return kdf.derive(password)
 
 
-def encrypt_wallet(wallet: "identity.Wallet", password: bytes) -> bytes:
+def encrypt_wallet(wallet: Wallet, password: bytes) -> bytes:
     """Encrypt wallet private key with AES-256-GCM.
 
     Format: version(1) | salt(16) | nonce(12) | ciphertext | tag(16)
@@ -92,7 +95,7 @@ def encrypt_wallet(wallet: "identity.Wallet", password: bytes) -> bytes:
     return bytes([FORMAT_VERSION]) + salt + nonce + ciphertext
 
 
-def decrypt_wallet(data: bytes, password: bytes) -> "identity.Wallet":
+def decrypt_wallet(data: bytes, password: bytes) -> Wallet:
     """Decrypt wallet private key from encrypted data."""
     if not password:
         raise ValueError("Empty password not allowed")
@@ -140,7 +143,7 @@ def decrypt_wallet(data: bytes, password: bytes) -> "identity.Wallet":
     return Wallet(public_key=public, address=address_from_pubkey(public), _private_key=private_key)
 
 
-def save_encrypted_wallet(wallet: "identity.Wallet", path: str, password: bytes) -> None:
+def save_encrypted_wallet(wallet: Wallet, path: str, password: bytes) -> None:
     """Save encrypted wallet to file."""
     enc = encrypt_wallet(wallet, password)
     # Write with restricted permissions
@@ -162,8 +165,9 @@ def save_encrypted_wallet(wallet: "identity.Wallet", path: str, password: bytes)
         _restrict_windows_acl(path)
 
 
-def load_encrypted_wallet(path: str, password: bytes) -> "identity.Wallet":
+def load_encrypted_wallet(path: str, password: bytes) -> Wallet:
     """Load encrypted wallet from file."""
     with open(path, "rb") as fh:
         data = fh.read()
     return decrypt_wallet(data, password)
+

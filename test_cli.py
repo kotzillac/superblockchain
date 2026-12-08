@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import argparse
 import os
 import tempfile
 import unittest
 
+import chain
+import db
 import identity
 import main
+import node
 
 
 class TestCli(unittest.TestCase):
@@ -50,7 +54,10 @@ class TestCli(unittest.TestCase):
 
 class TestWalletSubcommands(unittest.TestCase):
     def test_wallet_send_parsing(self):
-        args = main.parse_args(["wallet", "send", "0x1234567890123456789012345678901234567890", "100"])
+        args = main.parse_args([
+            "wallet", "send",
+            "0x1234567890123456789012345678901234567890", "100"
+        ])
         self.assertEqual(args.command, "wallet")
         self.assertEqual(args.wallet_command, "send")
         self.assertEqual(args.to, "0x1234567890123456789012345678901234567890")
@@ -63,7 +70,10 @@ class TestWalletSubcommands(unittest.TestCase):
         self.assertEqual(args.contract, "contract.bin")
 
     def test_wallet_call_parsing(self):
-        args = main.parse_args(["wallet", "call", "0x1234567890123456789012345678901234567890", "0xabcdef"])
+        args = main.parse_args([
+            "wallet", "call",
+            "0x1234567890123456789012345678901234567890", "0xabcdef"
+        ])
         self.assertEqual(args.command, "wallet")
         self.assertEqual(args.wallet_command, "call")
         self.assertEqual(args.address, "0x1234567890123456789012345678901234567890")
@@ -76,7 +86,10 @@ class TestWalletSubcommands(unittest.TestCase):
         self.assertIsNone(args.address)
 
     def test_wallet_balance_with_address(self):
-        args = main.parse_args(["wallet", "balance", "0x1234567890123456789012345678901234567890"])
+        args = main.parse_args([
+            "wallet", "balance",
+            "0x1234567890123456789012345678901234567890"
+        ])
         self.assertEqual(args.command, "wallet")
         self.assertEqual(args.wallet_command, "balance")
         self.assertEqual(args.address, "0x1234567890123456789012345678901234567890")
@@ -88,7 +101,10 @@ class TestWalletSubcommands(unittest.TestCase):
         self.assertIsNone(args.address)
 
     def test_wallet_nonce_with_address(self):
-        args = main.parse_args(["wallet", "nonce", "0x1234567890123456789012345678901234567890"])
+        args = main.parse_args([
+            "wallet", "nonce",
+            "0x1234567890123456789012345678901234567890"
+        ])
         self.assertEqual(args.command, "wallet")
         self.assertEqual(args.wallet_command, "nonce")
         self.assertEqual(args.address, "0x1234567890123456789012345678901234567890")
@@ -126,8 +142,8 @@ class TestKeystore(unittest.TestCase):
             keystore.encrypt_wallet(wallet, b"")
 
     def test_identity_save_load_encrypted(self):
-        import tempfile
         import os
+        import tempfile
         wallet = identity.Wallet.generate()
         pwd = b"testpassword123"
         with tempfile.NamedTemporaryFile(suffix=".pem.enc", delete=False) as f:
@@ -142,8 +158,8 @@ class TestKeystore(unittest.TestCase):
                 os.unlink(path)
 
     def test_identity_load_encrypted_wrong_password(self):
-        import tempfile
         import os
+        import tempfile
         wallet = identity.Wallet.generate()
         with tempfile.NamedTemporaryFile(suffix=".pem.enc", delete=False) as f:
             path = f.name
@@ -154,6 +170,104 @@ class TestKeystore(unittest.TestCase):
         finally:
             if os.path.exists(path):
                 os.unlink(path)
+
+
+class TestWalletCommands(unittest.TestCase):
+    def setUp(self):
+        db.close()
+        self.tmp = tempfile.mkdtemp(prefix="dochacoin-test-")
+        db.DB_PATH = self.tmp
+        os.environ["DOCHACOIN_DB_PATH"] = self.tmp
+        chain.blockchain.clear()
+        chain.mempool.clear()
+        chain.loadblockchain()
+        chain.create_genesis()
+
+    def tearDown(self):
+        db.close()
+
+    def test_wallet_send(self):
+        import cli
+        controller = node.NodeController(self.tmp, port=0, bootstrap_addrs=[], enable_mdns=False)
+        controller.start(offline=True)
+        try:
+            # Mine a block to give the wallet some balance
+            chain.mine_once(miner=controller.wallet.address)
+
+            # Send transaction
+            to_addr = "0x" + "11" * 20
+            result = cli.cmd_wallet_send(controller, argparse.Namespace(to=to_addr, amount="1000"))
+            self.assertEqual(result, 0)
+            # Verify in mempool
+            self.assertEqual(len(chain.mempool), 1)
+            self.assertEqual(chain.mempool[0].amount, 1000)
+            self.assertEqual(chain.mempool[0].receiver.hex(), "11" * 20)
+        finally:
+            controller.stop()
+
+    def test_wallet_balance(self):
+        import cli
+        controller = node.NodeController(self.tmp, port=0, bootstrap_addrs=[], enable_mdns=False)
+        controller.start(offline=True)
+        try:
+            # Mine a block to give the wallet some balance
+            chain.mine_once(miner=controller.wallet.address)
+
+            # Check balance (default: wallet address)
+            import io
+            import sys
+            captured = io.StringIO()
+            sys.stdout = captured
+            result = cli.cmd_wallet_balance(controller, argparse.Namespace(address=None))
+            sys.stdout = sys.__stdout__
+            self.assertEqual(result, 0)
+            output = captured.getvalue().strip()
+            self.assertIn(str(chain.BLOCK_REWARD), output)
+
+            # Check balance of another address
+            other_addr = "0x" + "22" * 20
+            captured = io.StringIO()
+            sys.stdout = captured
+            result = cli.cmd_wallet_balance(controller,
+                                            argparse.Namespace(address=other_addr))
+            sys.stdout = sys.__stdout__
+            self.assertEqual(result, 0)
+            output = captured.getvalue().strip()
+            self.assertIn("0 nanodoch", output)
+        finally:
+            controller.stop()
+
+    def test_wallet_nonce(self):
+        import cli
+        controller = node.NodeController(self.tmp, port=0, bootstrap_addrs=[], enable_mdns=False)
+        controller.start(offline=True)
+        try:
+            # Mine a block to give the wallet some balance
+            chain.mine_once(miner=controller.wallet.address)
+
+            # Check nonce (default: wallet address) - should be 0 initially
+            import io
+            import sys
+            captured = io.StringIO()
+            sys.stdout = captured
+            result = cli.cmd_wallet_nonce(controller, argparse.Namespace(address=None))
+            sys.stdout = sys.__stdout__
+            self.assertEqual(result, 0)
+            output = captured.getvalue().strip()
+            self.assertEqual(output, "0")
+
+            # Add a tx to mempool
+            controller.submit_transfer("11" * 20, 100)
+
+            captured = io.StringIO()
+            sys.stdout = captured
+            result = cli.cmd_wallet_nonce(controller, argparse.Namespace(address=None))
+            sys.stdout = sys.__stdout__
+            self.assertEqual(result, 0)
+            output = captured.getvalue().strip()
+            self.assertEqual(output, "1")
+        finally:
+            controller.stop()
 
 
 if __name__ == "__main__":
