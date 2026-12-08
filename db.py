@@ -17,6 +17,7 @@ to commit a block together with its storage writes.
 
 import os
 import threading
+from typing import cast
 
 import rocksdict
 
@@ -192,6 +193,45 @@ def read_nonce(address: bytes) -> int:
 def write_nonce(address: bytes, value: int) -> None:
     with _lock:
         _open().put(_nonce_key(address), int(value).to_bytes(8, "big"))
+
+
+def code_db_key(address: bytes) -> bytes:
+    return _code_key(address)
+
+
+def nonce_db_key(address: bytes) -> bytes:
+    return _nonce_key(address)
+
+
+def events_db_key(height: int) -> bytes:
+    return b"events:" + int(height).to_bytes(8, "big")
+
+
+STATE_PREFIXES = (b"storage:", b"balance:", b"code:", b"nonce:", b"events:")
+
+
+def rewrite_chain(blocks: dict[int, bytes], tip_hash: bytes,
+                  state: dict[bytes, bytes | int]) -> None:
+    """Replace the stored chain and the whole world state atomically.
+
+    Used by a reorg: the blocks that stay on the new main line are written
+    again together with the state replayed up to the new tip, and every
+    orphaned block and stale state key is deleted in the same batch.
+    """
+    with _lock:
+        rdb = _open()
+        batch = rocksdict.WriteBatch()
+        keys = cast(list[bytes], rdb.keys())
+        for raw in keys:
+            if raw.startswith(b"block:") or raw.startswith(STATE_PREFIXES):
+                batch.delete(raw)
+        for height, data in blocks.items():
+            batch.put(_block_key(height), bytes(data))
+        for key, value in state.items():
+            batch.put(bytes(key), _encode(value))
+        batch.put(b"meta:height", int(max(blocks, default=-1)).to_bytes(8, "big"))
+        batch.put(b"meta:hash", bytes(tip_hash))
+        rdb.write(batch)
 
 
 def commit_block(height: int, data: bytes, tip_hash: bytes,

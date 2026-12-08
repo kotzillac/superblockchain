@@ -58,6 +58,7 @@ SYS_CALLDATAREAD = 8
 SYS_BLAKE3 = 9
 SYS_SIGVERIFY = 10
 SYS_RETURN = 11
+SYS_LOG = 12  # a1 = topics addr, a2 = topics count, a3 = data addr, a4 = data len
 
 # Must cover SIGVERIFY_BASE_GAS so a single verification is affordable.
 DEFAULT_GAS = 200_000
@@ -70,6 +71,8 @@ RETURN_DATA_SIZE = 8  # bytes kept from a syscall RETURN value
 GAS_PER_BYTE_BLAKE3 = 3
 GAS_PER_BYTE_SIGVERIFY = 20
 GAS_PER_BYTE_CALLDATA = 1
+GAS_PER_TOPIC = 100          # flat cost per indexed topic
+GAS_PER_BYTE_LOG_DATA = 2    # per byte of event data
 # Fixed cost of one ed25519 verification, on top of the message bytes: an
 # empty-message verify still costs the node a full signature check.
 SIGVERIFY_BASE_GAS = 100_000
@@ -77,6 +80,10 @@ SIGVERIFY_BASE_GAS = 100_000
 # force a multi-megabyte host allocation regardless of the gas balance.
 MAX_HASH_BYTES = 1 << 20
 MAX_SIG_MESSAGE_BYTES = 1 << 16
+# Event limits
+MAX_TOPICS = 4               # same as Ethereum
+MAX_TOPIC_SIZE = 32          # 256-bit each
+MAX_LOG_DATA_SIZE = 1 << 16  # 64 KiB per event
 
 
 def _blake3(data: bytes) -> bytes:
@@ -115,6 +122,8 @@ class CallResult:
     gas_used: int
     writes: dict = field(default_factory=dict)
     return_data: bytes = b""
+    # Events emitted during the call (each = topics list + data bytes).
+    events: list[tuple[list[bytes], bytes]] = field(default_factory=list)
 
 
 class _Host:
@@ -129,6 +138,7 @@ class _Host:
         self.reader = reader  # callable(key_bytes) -> int
         self.return_data: bytes = b""
         self.returned = False
+        self.events: list[tuple[list[bytes], bytes]] = []
 
     def __call__(self, a0: int, a1: int, a2: int, a3: int, a4: int,
                  buf: bytes) -> tuple[bytes | None, int]:
@@ -213,6 +223,25 @@ class _Host:
             return (None, 1 if ok else 0)
         if a0 == SYS_RETURN:
             raise ReturnSignal(a1)
+        if a0 == SYS_LOG:
+            # a1 = pointer to array of 32-byte topic hashes (MAX_TOPICS max)
+            # a2 = number of topics
+            # a3 = pointer to data bytes
+            # a4 = length of data bytes
+            if a2 > MAX_TOPICS:
+                raise Revert()
+            if a4 > MAX_LOG_DATA_SIZE:
+                raise Revert()
+            self._pay(a2 * GAS_PER_TOPIC + a4 * GAS_PER_BYTE_LOG_DATA, 1)
+            topics = []
+            if a2 > 0:
+                arr = self._read(a1, a2 * 32)
+                for i in range(a2):
+                    topic = arr[i * 32:(i + 1) * 32]
+                    topics.append(topic)
+            data = self._read(a3, a4) if a4 > 0 else b""
+            self.events.append((topics, data))
+            return (None, 1)
         return (None, 0)
 
 
@@ -246,11 +275,11 @@ def execute_contract(code: bytes, address: bytes, caller: bytes,
         except Revert:
             if host.returned:
                 return CallResult(True, None, gas - dvm.gas_left(), dict(overlay),
-                                  host.return_data[:RETURN_DATA_SIZE])
-            return CallResult(False, None, gas, {})
+                                  host.return_data[:RETURN_DATA_SIZE], host.events)
+            return CallResult(False, None, gas, {}, b"", host.events)
     if result is None:
-        return CallResult(False, None, gas - gas_left, {})
-    return CallResult(True, result, gas - gas_left, dict(overlay))
+        return CallResult(False, None, gas - gas_left, {}, b"", host.events)
+    return CallResult(True, result, gas - gas_left, dict(overlay), b"", host.events)
 
 
 def deploy_contract(code: bytes, caller: bytes) -> bytes:
