@@ -29,6 +29,7 @@ import db
 import identity
 import node
 import p2p
+import smartcontract
 
 log = logging.getLogger("dochacoin.rpc")
 
@@ -404,8 +405,8 @@ class RPCServer:
             "dochacoin_getBlockTransactionCountByNumber": self._get_block_transaction_count,
             "eth_getBlockTransactionCountByNumber": self._get_block_transaction_count,
 
-            # Logs / Events - TODO: implement when event system is complete (DOC-11)
-            # "eth_getLogs": self._get_logs,
+            # Logs / Events (DOC-11)
+            "eth_getLogs": self._get_logs,
             # "eth_newFilter": self._new_filter,
             # "eth_newBlockFilter": self._new_block_filter,
             # "eth_newPendingTransactionFilter": self._new_pending_transaction_filter,
@@ -664,6 +665,161 @@ class RPCServer:
             count = len(chain.blockchain[height].transactions)
 
         return hex_int(count)
+
+    async def _get_logs(self, params: list) -> list:
+        """Get logs matching filter (eth_getLogs).
+
+        Parameters: [{fromBlock, toBlock, address, topics, blockHash}]
+        Returns: list of log objects with address, topics, data,
+        blockNumber, transactionIndex, logIndex
+        """
+        if len(params) != 1:
+            raise RPCError(INVALID_PARAMS, "eth_getLogs requires exactly 1 parameter")
+
+        filter_obj = params[0]
+        if not isinstance(filter_obj, dict):
+            raise RPCError(INVALID_PARAMS, "Filter must be an object")
+
+        # Parse filter parameters
+        from_block = filter_obj.get("fromBlock", "latest")
+        to_block = filter_obj.get("toBlock", "latest")
+        address_filter = filter_obj.get("address")
+        topics_filter = filter_obj.get("topics")
+        block_hash = filter_obj.get("blockHash")
+
+        # Parse block range
+        from_height = self._parse_block_param(from_block)
+        to_height = self._parse_block_param(to_block)
+
+        # If blockHash is specified, it overrides fromBlock/toBlock
+        if block_hash:
+            block_hash_bytes = parse_hex_bytes(block_hash)
+            if not block_hash_bytes or len(block_hash_bytes) != 32:
+                raise RPCError(INVALID_PARAMS, "Invalid blockHash")
+            # Find block by hash
+            with chain._lock:
+                for i, blk in enumerate(chain.blockchain):
+                    if blk.hash() == block_hash_bytes:
+                        from_height = to_height = i
+                        break
+                else:
+                    return []  # Block not found
+
+        # Default to latest block if not specified
+        with chain._lock:
+            latest = len(chain.blockchain) - 1
+        if from_height is None:
+            from_height = latest
+        if to_height is None:
+            to_height = latest
+
+        # Parse address filter
+        address_bytes = None
+        if address_filter:
+            if isinstance(address_filter, list):
+                address_bytes = [parse_hex_bytes(a) for a in address_filter]
+            else:
+                address_bytes = [parse_hex_bytes(address_filter)]
+            for a in address_bytes:
+                if not a or len(a) != 20:
+                    raise RPCError(INVALID_PARAMS, "Invalid address in filter")
+
+        # Parse topics filter (topics can be null for wildcards)
+        parsed_topics: list[bytes | list[bytes] | None] = []
+        if topics_filter and isinstance(topics_filter, list):
+            for topic in topics_filter:
+                if topic is None:
+                    parsed_topics.append(None)  # Wildcard
+                elif isinstance(topic, list):
+                    # OR of multiple topics at this position
+                    parsed_topics.append([parse_hex_bytes(t) for t in topic if t])
+                else:
+                    t = parse_hex_bytes(topic)
+                    if t and len(t) == 32:
+                        parsed_topics.append(t)
+                    else:
+                        parsed_topics.append(None)  # Invalid = wildcard
+
+        # Collect matching logs
+        result = []
+        log_index = 0
+
+        with chain._lock:
+            start = max(0, from_height if from_height is not None else 0)
+            end = min(len(chain.blockchain) - 1, to_height if to_height is not None else latest)
+            if start > end:
+                return []
+
+            for height in range(start, end + 1):
+                block = chain.blockchain[height]
+                # Read events for this block
+                events_key = db.events_db_key(height)
+                raw = db.read_raw(events_key)
+                if not raw or raw == 0:
+                    continue
+                # read_raw returns int, convert to bytes
+                if isinstance(raw, int):
+                    raw_bytes = raw.to_bytes((raw.bit_length() + 7) // 8, "big")
+                else:
+                    raw_bytes = raw
+                events = decode_events(raw_bytes)
+                if not events:
+                    continue
+
+                for event in events:
+                    tx_idx = event["tx_index"]
+                    topics = event["topics"]
+                    data = event["data"]
+
+                    # Get the transaction to find the contract address
+                    if tx_idx >= len(block.transactions):
+                        continue
+                    tx = block.transactions[tx_idx]
+
+                    # For contract calls, the address is the contract address (receiver)
+                    # For deployments, it's the new contract address
+                    log_address = tx.receiver
+                    if tx.kind == 1:  # deploy
+                        log_address = smartcontract.contract_address(tx.data)
+
+                    # Check address filter
+                    if address_bytes is not None and log_address not in address_bytes:
+                        continue
+
+                    # Check topics filter
+                    if parsed_topics is not None:
+                        match = True
+                        for i, topic_filter in enumerate(parsed_topics):
+                            if topic_filter is None:
+                                continue  # Wildcard
+                            if i >= len(topics):
+                                match = False
+                                break
+                            if isinstance(topic_filter, list):
+                                if topics[i] not in topic_filter:
+                                    match = False
+                                    break
+                            elif topics[i] != topic_filter:
+                                match = False
+                                break
+                        if not match:
+                            continue
+
+                    # Add to results
+                    result.append({
+                        "address": hex_bytes(log_address),
+                        "topics": [hex_bytes(t) for t in topics],
+                        "data": hex_bytes(data),
+                        "blockNumber": hex_int(height),
+                        "transactionHash": hex_bytes(block.transactions[tx_idx].hash()),
+                        "transactionIndex": hex_int(tx_idx),
+                        "blockHash": hex_bytes(block.hash()),
+                        "logIndex": hex_int(log_index),
+                        "removed": False,
+                    })
+                    log_index += 1
+
+        return result
 
     # -----------------------------------------------------------------------
     # WebSocket handling
