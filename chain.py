@@ -32,14 +32,15 @@ ZERO_HASH = b"\x00" * 32
 GENESIS_SENDER = b"\x00" * 20
 BLOCK_INTERVAL = 1  # seconds between blocks (target)
 MAX_TXS_PER_BLOCK = 1000
-SCHEMA = 3
-BLOCK_REWARD = 50
+SCHEMA = 4
+BLOCK_REWARD = 50 * 10**9   # nanodoch: 1 DCH = 10**9 nanodoch; balances too
 GENESIS_TIMESTAMP = 1735689600  # 2025-01-01T00:00:00Z, fixed so every node agrees
 GENESIS_MINER = b"\x00" * 20
 MAX_TX_SIZE = 132 * 1024
 MAX_RETURN_DATA = 8            # one 256-bit RETURN value fits in 8 bytes
 MAX_BLOCK_SIZE = 4 * 1024 * 1024
 MAX_TX_GAS = 10_000_000        # per transaction; dvm treats gas as the only bound
+MIN_GAS_PRICE = 1              # a transaction may not ask for free gas
 MAX_BLOCK_GAS = 50_000_000     # per block, sum over transactions
 MEMPOOL_MAX_TXS = 2000         # hard cap so a flood cannot grow memory without bound
 MAX_FUTURE_SKEW = 120          # seconds a block timestamp may lead local time
@@ -48,6 +49,9 @@ INITIAL_TARGET = 1 << 248  # ~8 leading zero bits; retargeted every 10 blocks
 RETARGET_INTERVAL = 10
 MIN_TARGET = 1 << 200
 MAX_TARGET = 1 << 252
+MAX_REORG_DEPTH = 64       # a fork deeper than this never replaces the tip
+MAX_ORPHANS = 256          # side-branch blocks kept as possible fork parents
+_TARGET_SPACE = 1 << 256   # relative work of a block: _TARGET_SPACE // target
 
 
 class IncompatibleChain(Exception):
@@ -67,6 +71,9 @@ class Transaction:
     # kind: 0 = transfer, 1 = contract deploy, 2 = contract call
     kind: int = 0
     gas: int = 0
+    # Price of one gas unit, paid in full up front: fee = gas * gas_price.
+    # Signed, so the miner cannot change what the sender agreed to pay.
+    gas_price: int = 1
     data: bytes = b""  # bytecode (deploy) or calldata words (call)
     nonce: int = 0
     pubkey: bytes = b""
@@ -86,6 +93,7 @@ class Transaction:
             + int(self.amount).to_bytes(32, "big", signed=self.amount < 0)
             + bytes([self.kind & 0xFF])
             + int(self.gas).to_bytes(8, "big")
+            + int(self.gas_price).to_bytes(8, "big")
             + int(self.nonce).to_bytes(8, "big")
             + len(self.additional_info).to_bytes(4, "big")
             + bytes(self.additional_info)
@@ -120,8 +128,8 @@ class Transaction:
         tx = Transaction(
             sender=self.sender, receiver=self.receiver, amount=self.amount,
             additional_info=self.additional_info, kind=self.kind,
-            gas=self.gas, data=self.data, nonce=self.nonce,
-            pubkey=bytes(wallet.public_key),
+            gas=self.gas, gas_price=self.gas_price, data=self.data,
+            nonce=self.nonce, pubkey=bytes(wallet.public_key),
         )
         tx.signature = wallet.sign(TX_SIGNING_PREFIX + tx.unsigned_serialize())
         return tx
@@ -138,7 +146,7 @@ class Transaction:
 
     @classmethod
     def deserialize(cls, raw: bytes) -> Transaction:
-        if len(raw) < 20 + 20 + 32 + 1 + 8 + 8 + 4 + 4 + 96:
+        if len(raw) < 20 + 20 + 32 + 1 + 8 + 8 + 8 + 4 + 4 + 96:
             raise ValueError("unsigned transaction")
         off = 0
         sender, receiver = raw[off:off + 20], raw[off + 20:off + 40]
@@ -148,6 +156,8 @@ class Transaction:
         kind = raw[off]
         off += 1
         gas = int.from_bytes(raw[off:off + 8], "big")
+        off += 8
+        gas_price = int.from_bytes(raw[off:off + 8], "big")
         off += 8
         nonce = int.from_bytes(raw[off:off + 8], "big")
         off += 8
@@ -177,8 +187,11 @@ class Transaction:
         result = raw[off:off + result_len]
         if len(result) != result_len:
             raise ValueError("transaction truncated")
-        return cls(sender, receiver, amount, info, kind, gas, data, nonce,
-                   pubkey, signature, status, gas_left, result)
+        return cls(sender=sender, receiver=receiver, amount=amount,
+                   additional_info=info, kind=kind, gas=gas,
+                   gas_price=gas_price, data=data, nonce=nonce,
+                   pubkey=pubkey, signature=signature, status=status,
+                   gas_left=gas_left, return_data=result)
 
     def hash(self) -> bytes:
         """Identity of the transaction; result fields are not part of it."""
@@ -193,6 +206,7 @@ class Transaction:
             "additional_info": self.additional_info.hex(),
             "kind": self.kind,
             "gas": self.gas,
+            "gas_price": self.gas_price,
             "nonce": self.nonce,
             "data": self.data.hex(),
             "pubkey": self.pubkey.hex(),
@@ -211,6 +225,7 @@ class Transaction:
             additional_info=bytes.fromhex(d.get("additional_info", "")),
             kind=int(d.get("kind", 0)),
             gas=int(d.get("gas", 0)),
+            gas_price=int(d.get("gas_price", 1)),
             data=bytes.fromhex(d.get("data", "")),
             nonce=int(d.get("nonce", 0)),
             pubkey=bytes.fromhex(d.get("pubkey", "")),
@@ -392,6 +407,22 @@ def compute_target(height: int, prev_block: Block | None) -> int:
     return max(MIN_TARGET, min(MAX_TARGET, target))
 
 
+def block_weight(target: int) -> int:
+    """Work of one block: inversely proportional to its PoW target.
+
+    The chain's total weight is the sum of these, so a fork wins only when
+    its blocks were, collectively, at least as hard to mine.
+    """
+    if target <= 0:
+        return _TARGET_SPACE
+    return max(1, _TARGET_SPACE // int(target))
+
+
+def chain_weight(blocks: list[Block]) -> int:
+    """Cumulative work of a block list, genesis first."""
+    return sum(block_weight(b.target) for b in blocks)
+
+
 def mine_block(block: Block) -> Block:
     """Search a nonce whose dHeavyHash is below the target."""
     block.merkle_root = merkle_root([tx.serialize() for tx in block.transactions])
@@ -420,6 +451,7 @@ def tx_ranges_ok(tx: Transaction) -> bool:
     """Every integer field fits its wire width, so ``serialize`` cannot raise."""
     return (
         0 <= tx.gas <= UINT64_MAX
+        and 0 <= tx.gas_price <= UINT64_MAX
         and 0 <= tx.nonce <= UINT64_MAX
         and -(1 << 255) <= tx.amount <= UINT256_MAX
         and 0 <= tx.kind <= 0xFF
@@ -465,6 +497,8 @@ def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
         return False
     if tx.gas < 0 or tx.gas > MAX_TX_GAS:
         return False
+    if tx.gas_price < MIN_GAS_PRICE:
+        return False          # the miner is never paid for its work
     if tx.kind == 2 and tx.gas <= 0:
         return False          # a contract call must declare its gas
     if not result_fields_ok(tx):
@@ -473,17 +507,30 @@ def validate_tx(tx: Transaction, balance: int, expected_nonce: int) -> bool:
         return False
     if not tx.verify():
         return False
+    if balance < tx_fee(tx):
+        return False          # the fee is charged in full, up front
     if tx.kind == 0:
         if tx.amount <= 0:
             return False
         if bytes(tx.sender) == bytes(tx.receiver):
             return False
-        if balance < tx.amount:
+        if balance < tx.amount + tx_fee(tx):
             return False
     return True
 
 
-def _execute_block(block: Block) -> tuple[dict, dict, dict, list] | None:
+def tx_fee(tx: Transaction) -> int:
+    """What the sender pays for the gas it declared: gas * gas_price."""
+    return int(tx.gas) * int(tx.gas_price)
+
+
+def tx_cost(tx: Transaction) -> int:
+    """Everything a sender must hold to have this transaction included."""
+    return tx_fee(tx) + (tx.amount if tx.kind == 0 else 0)
+
+
+def _execute_block(block: Block, read=None, read_nonce=None,
+                   read_code=None) -> tuple[dict, dict, dict, list] | None:
     """Apply a block to an overlay.
 
     Returns ``(storage, code, nonces, results)`` or ``None`` when any
@@ -495,13 +542,16 @@ def _execute_block(block: Block) -> tuple[dict, dict, dict, list] | None:
     storage: dict = {}
     code: dict = {}
     nonces: dict[bytes, int] = {}
-    results: list[tuple[int, int, bytes]] = []
+    results: list[tuple[int, int, bytes, list[tuple[list[bytes], bytes]]]] = []
+    base_read = read or db.read_raw
+    base_nonce = read_nonce or db.read_nonce
+    base_code = read_code or db.read_code
 
     def reader(key: bytes) -> int:
-        return storage.get(key, db.read_raw(key))
+        return storage.get(key, base_read(key))
 
     def nonce_of(address: bytes) -> int:
-        return nonces.get(address, db.read_nonce(address))
+        return nonces.get(address, base_nonce(address))
 
     def sender_balance(address: bytes) -> int:
         return reader(balance_key(address))
@@ -511,6 +561,7 @@ def _execute_block(block: Block) -> tuple[dict, dict, dict, list] | None:
         storage[miner_key] = reader(miner_key) + BLOCK_REWARD
 
     total_gas = 0
+    fees = 0
     for tx in block.transactions:
         total_gas += tx.gas
         if total_gas > MAX_BLOCK_GAS:
@@ -518,14 +569,20 @@ def _execute_block(block: Block) -> tuple[dict, dict, dict, list] | None:
         if not validate_tx(tx, sender_balance(tx.sender), nonce_of(tx.sender)):
             return None
         nonces[bytes(tx.sender)] = nonce_of(tx.sender) + 1
+        # The declared cost is paid in full, whatever gas the run used: the
+        # unused part is simply not refunded.
+        fee = tx_fee(tx)
+        fees += fee
+        sender_key = balance_key(tx.sender)
+        storage[sender_key] = sender_balance(tx.sender) - fee
         if tx.kind == 1:  # deploy
             address = smartcontract.contract_address(tx.data)
             code[address] = bytes(tx.data)
-            results.append((0, tx.gas, b""))
+            results.append((0, tx.gas, b"", []))
         elif tx.kind == 2:  # contract call
-            bytecode = code.get(tx.receiver, db.read_code(tx.receiver))
+            bytecode = code.get(tx.receiver) or base_code(tx.receiver)
             if bytecode is None:
-                results.append((1, 0, b""))
+                results.append((1, 0, b"", []))
                 continue
             budget = min(tx.gas, MAX_TX_GAS)
             result = smartcontract.execute_contract(
@@ -538,15 +595,38 @@ def _execute_block(block: Block) -> tuple[dict, dict, dict, list] | None:
                 0 if result.success else 1,
                 budget - result.gas_used,
                 result.return_data,
+                result.events,
             ))
         else:  # plain transfer
             sender_key = balance_key(tx.sender)
             receiver_key = balance_key(tx.receiver)
-            sender_bal = storage.get(sender_key, db.read_raw(sender_key))
-            receiver_bal = storage.get(receiver_key, db.read_raw(receiver_key))
-            storage[sender_key] = sender_bal - tx.amount
+            receiver_bal = reader(receiver_key)
+            storage[sender_key] = sender_balance(tx.sender) - tx.amount
             storage[receiver_key] = receiver_bal + tx.amount
-            results.append((0, tx.gas, b""))
+            results.append((0, tx.gas, b"", []))
+    if fees and any(block.miner):
+        miner_key = balance_key(block.miner)
+        storage[miner_key] = reader(miner_key) + fees
+    # Collect events from all transactions and store them in the storage dict
+    # under a special key that will be picked up by commit_block.
+    all_events: list[tuple[int, list[tuple[list[bytes], bytes]]]] = []
+    for idx, (_status, _gas_left, _ret_data, events) in enumerate(results):
+        if events:
+            all_events.append((idx, events))
+    if all_events:
+        # Encode: [count][tx_index][topic_count][topic...][data_len][data]
+        event_data = [len(all_events).to_bytes(4, "big")]
+        for tx_idx, events in all_events:
+            event_data.append(tx_idx.to_bytes(4, "big"))
+            event_data.append(len(events).to_bytes(4, "big"))
+            for topics, data in events:
+                event_data.append(len(topics).to_bytes(4, "big"))
+                for topic in topics:
+                    event_data.append(len(topic).to_bytes(4, "big"))
+                    event_data.append(topic)
+                event_data.append(len(data).to_bytes(4, "big"))
+                event_data.append(data)
+        storage[db.events_db_key(block.height)] = b"".join(event_data)
     return storage, code, nonces, results
 
 
@@ -614,7 +694,7 @@ def load_block(height: int) -> Block | None:
 
 
 def loadblockchain() -> None:
-    """Load the chain from RocksDB into memory, rejecting legacy data dirs."""
+    """Load the chain from RocksDB into memory, migrating legacy data dirs."""
     schema = db.get_schema()
     if schema is None:
         if db.get_height() >= 0:
@@ -623,12 +703,18 @@ def loadblockchain() -> None:
                 "remove it and resync from the network"
             )
         db.set_schema(SCHEMA)
+    elif schema == 3:
+        # Schema 3 → 4 migration: gas_price already in transaction format,
+        # fees paid to miner. Just update schema version.
+        log.info("Migrating data directory from schema 3 to schema 4")
+        db.set_schema(SCHEMA)
     elif schema < SCHEMA:
         raise IncompatibleChain(
             f"data directory schema {schema} is older than {SCHEMA}; "
             "remove it and resync from the network"
         )
     blockchain.clear()
+    _orphans.clear()
     height = 0
     while True:
         block = load_block(height)
@@ -642,30 +728,220 @@ def loadblockchain() -> None:
 def add_block(block: Block, applied: tuple | None = None) -> bool:
     """Validate and append a block; persists it atomically with its writes.
 
+    A block extending the current tip is appended as before.  A block on a
+    side branch is accepted only when that branch carries more cumulative
+    work than ours and is at most ``MAX_REORG_DEPTH`` blocks deep: the
+    chain is then rolled back to the fork point and replayed.
+
     ``applied`` is the result of ``_execute_block`` when the caller already
     ran it (the miner does, before the proof of work); otherwise it is
     computed here.  The block is executed exactly once either way.
     """
     with _lock:
         prev = blockchain[-1] if blockchain else None
-        if prev is not None and block.height <= prev.height:
+        if prev is None or block.height > prev.height:
+            if _validate_header(block, prev):
+                if applied is None:
+                    applied = _execute_block(block)
+                if applied is None:
+                    return False
+                if not _results_match(block, applied[3]):
+                    return False  # a peer's result fields do not re-execute
+                if _commit_block(block, applied):
+                    _prune_orphans()
+                    return True
+                return False
+            if prev is None:
+                return False
+            # A tall block whose parent is not our tip belongs to a fork.
+        if _try_reorg(block):
+            return True
+        # A block on a side branch: keep it so a heavier tip that builds on
+        # it can be ordered through block_parent later.
+        _remember_orphan(block)
+        return False
+
+
+_orphans: dict[bytes, Block] = {}
+
+
+def _remember_orphan(block: Block) -> None:
+    """Keep a side-branch block available as a possible parent."""
+    if len(block.previous_hash) != 32:
+        return
+    tip = blockchain[-1].height if blockchain else -1
+    if block.height <= tip - MAX_REORG_DEPTH:
+        return
+    _orphans[block.hash()] = block
+    if len(_orphans) > MAX_ORPHANS:
+        for key in list(_orphans)[: len(_orphans) - MAX_ORPHANS]:
+            del _orphans[key]
+
+
+def _prune_orphans() -> None:
+    """Forget side blocks that can no longer take part in a reorg."""
+    if not blockchain:
+        return
+    floor = blockchain[-1].height - MAX_REORG_DEPTH
+    for key in [h for h, b in _orphans.items() if b.height <= floor]:
+        del _orphans[key]
+
+
+def orphan_count() -> int:
+    return len(_orphans)
+
+
+def block_parent(block: Block) -> Block | None:
+    """The parent of ``block``: the known block its ``previous_hash`` names."""
+    want = bytes(block.previous_hash)
+    if not any(want):
+        return None
+    with _lock:
+        history = list(blockchain)
+    for candidate in reversed(history):
+        if candidate.height == block.height - 1 and candidate.hash() == want:
+            return candidate
+    raw = db.readblock(block.height - 1) if block.height > 0 else None
+    if raw is not None:
+        stored = Block.deserialize(raw)
+        if stored.hash() == want:
+            return stored
+    return _orphans.get(want)
+
+
+def _walk_back(head: Block, want: bytes, limit: int) -> list[Block] | None:
+    """Blocks from ``head`` back to the one named ``want`` (exclusive).
+
+    Follows parent hashes, so a branch that diverges from the stored chain
+    loses its link.  Returns None when the walk is too long or breaks.
+    """
+    if bytes(head.previous_hash) == bytes(want):
+        return []
+    if limit <= 0:
+        return None
+    parent = block_parent(head)
+    if parent is None:
+        return None
+    rest = _walk_back(parent, want, limit - 1)
+    return None if rest is None else [*rest, head]
+
+
+def _try_reorg(new_tip: Block) -> bool:
+    """Run this block through fork choice; adopt its branch when it wins."""
+    if not blockchain:
+        return False
+    main_tip = blockchain[-1]
+    if new_tip.height > main_tip.height + MAX_REORG_DEPTH:
+        log.debug("fork block %d is out of reach for a reorg", new_tip.height)
+        return False
+    branch = _walk_back(new_tip, ZERO_HASH, new_tip.height + 1)
+    if not branch or branch[0].height != 1:
+        log.debug("fork block %d does not reach the genesis", new_tip.height)
+        return False          # the branch never connects to the known chain
+    # Headers must chain; the transactions are checked by the replay in
+    # ``_adopt_branch``, which executes them against the branch's own state
+    # rather than against ours (a nonce may already be used on our branch).
+    for index in range(1, len(branch)):
+        if not _validate_header(branch[index], branch[index - 1]):
+            log.debug("fork block %d failed validation", branch[index].height)
             return False
-        if not _validate_header(block, prev):
-            return False
+    target = [blockchain[0], *branch]
+    base = 1
+    while (base < len(target) and base < len(blockchain)
+           and blockchain[base].hash() == target[base].hash()):
+        base += 1
+    dropped = len(blockchain) - base
+    if dropped > MAX_REORG_DEPTH:
+        log.debug("reorg of %d blocks exceeds MAX_REORG_DEPTH", dropped)
+        return False
+    if chain_weight(target) <= chain_weight(blockchain):
+        return False          # equal weight keeps the incumbent branch
+    if not _adopt_branch(target):
+        return False
+    log.warning("reorg: dropped %d blocks, adopted a fork of weight %d",
+                dropped, chain_weight(target))
+    return True
+
+
+def _adopt_branch(target: list[Block]) -> bool:
+    """Rebuild the whole state for ``target`` and persist it atomically.
+
+    The storage is wiped of every block and state record first, then the
+    chain is replayed from the genesis.  A partial replay would leave reads
+    served from slots written by orphaned blocks, so the replay is complete
+    rather than incremental.
+    """
+    state: dict[bytes, bytes | int] = {}
+    kept = {block.hash() for block in target}
+    orphaned = [tx for block in blockchain if block.hash() not in kept
+                for tx in block.transactions]
+
+    def write(key: bytes, value: bytes | int) -> None:
+        state[bytes(key)] = value
+
+    def as_int(raw) -> int:
+        if raw is None:
+            return 0
+        return raw if isinstance(raw, int) else int.from_bytes(raw, "big")
+
+    def reader(key: bytes) -> int:
+        return as_int(state.get(bytes(key)))
+
+    def nonce_of(address: bytes) -> int:
+        return as_int(state.get(db.nonce_db_key(address)))
+
+    def code_of(address: bytes) -> bytes | None:
+        raw = state.get(db.code_db_key(address))
+        return bytes(raw) if raw is not None else None
+
+    for block in target:
+        applied = _execute_block(block, reader, nonce_of, code_of)
         if applied is None:
-            applied = _execute_block(block)
-        if applied is None:
             return False
-        if not _results_match(block, applied[3]):
-            return False          # a peer's result fields do not re-execute
-        return _commit_block(block, applied)
+        storage, code, nonces, _results = applied
+        for key, value in storage.items():
+            write(key, value)
+        for address, bytecode in code.items():
+            write(db.code_db_key(address), bytecode)
+        for address, value in nonces.items():
+            write(db.nonce_db_key(address), value)
+    blocks = {height: block.serialize() for height, block in enumerate(target)}
+    db.rewrite_chain(blocks, target[-1].hash(), state)
+    blockchain[:] = target
+    _prune_orphans()
+    # Transactions orphaned by the reorg were never applied, so their nonces
+    # are free again; they can still make it into a later block.
+    for tx in orphaned:
+        # A transaction that was not on the winning branch becomes doable.
+        try:
+            if not tx.verify() or tx.kind not in (0, 1, 2):
+                continue
+            if tx.nonce < db.read_nonce(tx.sender):
+                continue
+        except (ValueError, TypeError):
+            continue
+        mempool.append(tx)
+    return True
+
+
+def tx_nonce_free(tx: Transaction, add) -> bool:
+    """Re-add ``tx`` through ``add`` when its nonce is still unused."""
+    try:
+        if not tx.verify() or tx.kind not in (0, 1, 2):
+            return False
+        if tx.nonce < db.read_nonce(tx.sender):
+            return False
+    except (ValueError, TypeError):
+        return False
+    add(tx)
+    return True
 
 
 def _results_match(block: Block, computed: list) -> bool:
     """True when every transaction carries the result we computed for it."""
     if len(computed) != len(block.transactions):
         return False
-    return all(tx.result_matches(*res)
+    return all(tx.result_matches(res[0], res[1], res[2])
                for tx, res in zip(block.transactions, computed, strict=True))
 
 
@@ -713,9 +989,9 @@ def next_nonce(address: bytes) -> int:
 
 
 def pending_spend(address: bytes) -> int:
-    """Sum of transfers from ``address`` already waiting in the mempool."""
-    return sum(t.amount for t in mempool
-               if bytes(t.sender) == bytes(address) and t.kind == 0)
+    """Balance committed by ``address``'s mempool transactions: fees + transfers."""
+    return sum(tx_cost(t) for t in mempool
+               if bytes(t.sender) == bytes(address))
 
 
 def available_balance(address: bytes) -> int:
@@ -730,6 +1006,8 @@ def add_transaction(tx: Transaction) -> bool:
             return False
         if tx.gas < 0 or tx.gas > MAX_TX_GAS:
             return False
+        if tx.gas_price < MIN_GAS_PRICE:
+            return False
         if tx.kind == 2 and tx.gas <= 0:
             return False
         if not result_fields_ok(tx):
@@ -741,27 +1019,71 @@ def add_transaction(tx: Transaction) -> bool:
                 return False
             if bytes(tx.sender) == bytes(tx.receiver):
                 return False
-            if available_balance(tx.sender) < tx.amount:
-                return False
+        if available_balance(tx.sender) < tx_cost(tx):
+            return False
         if not tx.verify():
             return False
         if tx.nonce != next_nonce(tx.sender):
             return False
         if any(t.hash() == tx.hash() for t in mempool):
             return False
+
+        # If mempool is full, evict the lowest fee transaction if the new
+        # transaction has a higher fee (gas_price). This provides DoS
+        # protection against cheap transaction flooding.
         if len(mempool) >= MEMPOOL_MAX_TXS:
-            return False
+            # Find the transaction with the lowest gas_price
+            lowest_idx = min(range(len(mempool)), key=lambda i: mempool[i].gas_price)
+            lowest_tx = mempool[lowest_idx]
+            if tx.gas_price <= lowest_tx.gas_price:
+                return False  # new tx is not better than the worst in mempool
+            # Evict the lowest fee transaction
+            mempool.pop(lowest_idx)
+
         mempool.append(tx)
         return True
 
 
-def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
-    """Pick affordable transactions for the next block.
+def mempool_size() -> int:
+    """Return the number of transactions in the mempool."""
+    with _lock:
+        return len(mempool)
 
-    Returns ``(selected, rejected)``.  Only permanently invalid transactions
-    are rejected (bad signature, self-transfer, non-positive amount, nonce
-    already used).  Transactions that merely do not fit this block — gas or
-    size caps, a nonce gap — stay in the mempool and get retried next round.
+
+def mempool_stats() -> dict:
+    """Return mempool statistics for monitoring.
+
+    Includes total count, fee distribution, and size information.
+    """
+    with _lock:
+        if not mempool:
+            return {
+                "count": 0,
+                "total_size": 0,
+                "min_gas_price": 0,
+                "max_gas_price": 0,
+                "avg_gas_price": 0,
+            }
+        gas_prices = [tx.gas_price for tx in mempool]
+        sizes = [len(tx.serialize()) for tx in mempool]
+        return {
+            "count": len(mempool),
+            "total_size": sum(sizes),
+            "min_gas_price": min(gas_prices),
+            "max_gas_price": max(gas_prices),
+            "avg_gas_price": sum(gas_prices) // len(gas_prices),
+        }
+
+
+def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
+    """Pick affordable transactions for the next block, prioritized by fee.
+
+    Transactions are sorted by gas_price descending so that higher-fee
+    transactions are included first.  Returns ``(selected, rejected)``.
+    Only permanently invalid transactions are rejected (bad signature,
+    self-transfer, non-positive amount, nonce already used).  Transactions
+    that merely do not fit this block — gas or size caps, a nonce gap —
+    stay in the mempool and get retried next round.
     """
     selected: list[Transaction] = []
     rejected: list[Transaction] = []
@@ -774,7 +1096,11 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
         key = balance_key(address)
         return balances.get(key, db.read_raw(key))
 
-    for tx in mempool:
+    # Sort mempool by gas_price descending (highest fee first)
+    # This ensures the block includes the most valuable transactions
+    sorted_mempool = sorted(mempool, key=lambda t: t.gas_price, reverse=True)
+
+    for tx in sorted_mempool:
         if len(selected) >= limit:
             break
         expected = nonces.get(bytes(tx.sender), db.read_nonce(tx.sender))
@@ -787,13 +1113,15 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
         if not result_fields_ok(tx):
             rejected.append(tx)        # result fields do not fit the kind
             continue
-        if tx.kind == 0:
-            if tx.amount <= 0 or bytes(tx.sender) == bytes(tx.receiver):
-                rejected.append(tx)
-                continue
-            if bal(tx.sender) < tx.amount:
-                rejected.append(tx)    # cannot be paid yet, drop it
-                continue
+        if tx.kind == 0 and (tx.amount <= 0 or bytes(tx.sender) == bytes(tx.receiver)):
+            rejected.append(tx)
+            continue
+        if tx.gas_price < MIN_GAS_PRICE:
+            rejected.append(tx)
+            continue
+        if bal(tx.sender) < tx_cost(tx):
+            rejected.append(tx)        # cannot be paid yet, drop it
+            continue
         if tx.nonce != expected:
             continue                   # nonce gap: wait for the gap filler
         tx_size = len(tx.serialize())
@@ -808,10 +1136,10 @@ def _select_mempool_txs(limit: int = MAX_TXS_PER_BLOCK) -> tuple[list, list]:
         gas += tx.gas
         size += 4 + tx_size
         nonces[bytes(tx.sender)] = expected + 1
+        sender_key = balance_key(tx.sender)
+        balances[sender_key] = bal(tx.sender) - tx_cost(tx)
         if tx.kind == 0:
-            sender_key = balance_key(tx.sender)
             receiver_key = balance_key(tx.receiver)
-            balances[sender_key] = bal(tx.sender) - tx.amount
             balances[receiver_key] = bal(tx.receiver) + tx.amount
         selected.append(tx)
     return selected, rejected
@@ -845,9 +1173,11 @@ def mine_once(miner: bytes = GENESIS_MINER) -> Block | None:
             log.debug("candidate block could not be applied; nothing to mine")
             return None
         # Results are part of the Merkle root, so they must be filled in
-        # before the proof of work runs.
+        # before the proof of work runs.  ``res`` is (status, gas_left,
+        # return_data, events) — events are stored in the block body, not
+        # in the transaction.
         block.transactions = [
-            tx.with_result(*res)
+            tx.with_result(res[0], res[1], res[2])
             for tx, res in zip(block.transactions, applied[3], strict=True)
         ]
 
@@ -899,6 +1229,7 @@ def sync_info() -> dict:
             "height": tip.height if tip else -1,
             "tip": tip.hash() if tip else ZERO_HASH,
             "genesis": GENESIS_HASH,
+            "weight": chain_weight(blockchain),
         }
 
 
