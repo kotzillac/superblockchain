@@ -15,9 +15,23 @@ INCLUDE = SDK_ROOT / "include"
 LINKER = SDK_ROOT / "linker" / "rv32i.ld"
 CRT0 = SDK_ROOT / "lib" / "crt0.S"
 
-# Use absolute path to GCC
-GCC = str((SDK_ROOT.parent / "tools" / "bin" / "riscv-none-elf-gcc.exe").resolve())
-OBJCOPY = str((SDK_ROOT.parent / "tools" / "bin" / "riscv-none-elf-objcopy.exe").resolve())
+# Find GCC in PATH or tools directory
+def _find_tool(name: str) -> str:
+    """Find tool in PATH or tools/bin directory."""
+    # First check PATH
+    for path_dir in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(path_dir) / name
+        if candidate.exists():
+            return str(candidate)
+    # Fallback to tools/bin
+    tools_candidate = SDK_ROOT.parent / "tools" / "bin" / name
+    if tools_candidate.exists():
+        return str(tools_candidate)
+    # Fallback to just the name (let PATH handle it)
+    return name
+
+GCC = _find_tool("riscv-none-elf-gcc.exe")
+OBJCOPY = _find_tool("riscv-none-elf-objcopy.exe")
 CFLAGS = [
     "-march=rv32i", "-mabi=ilp32",
     "-nostdlib", "-nostartfiles",
