@@ -36,4 +36,11 @@ typedef int32_t syscall_result_t;
 #define MAX_LOG_DATA_SIZE   (1 << 16)   // 64 KiB
 #define RETURN_DATA_SIZE    8           // байт, возвращаемых через RETURN
 
+// DVM Storage buffer requirements:
+// SLOAD and SSTORE syscalls require a 64-byte buffer passed via register a6.
+// The buffer MUST be 64-byte aligned in VM memory.
+// Use: uint8_t buffer[64] __attribute__((aligned(64)));
+#define STORAGE_BUFFER_SIZE 64
+#define STORAGE_BUFFER_ALIGN 64
+
 #endif

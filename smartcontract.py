@@ -145,7 +145,7 @@ class _Host:
         """Dispatch one syscall; ``ReturnSignal`` unwinds the VM via Revert."""
         try:
             return self._dispatch(a0, a1 & 0xFFFFFFFF, a2 & 0xFFFFFFFF,
-                                  a3 & 0xFFFFFFFF, a4 & 0xFFFFFFFF)
+                                  a3 & 0xFFFFFFFF, a4 & 0xFFFFFFFF, buf)
         except ReturnSignal as ret:
             # a1 is a 32-bit register; keep it unsigned in 8 bytes.
             self.return_data = (ret.value & 0xFFFFFFFF).to_bytes(8, "big")
@@ -179,14 +179,41 @@ class _Host:
             raise Revert()
 
     def _dispatch(self, a0: int, a1: int, a2: int, a3: int,
-                  a4: int) -> tuple[bytes | None, int]:
+                  a4: int, buf: bytes) -> tuple[bytes | None, int]:
         if a0 == SYS_SLOAD:
-            key = storage_key(self.address, a1 & MASK256)
+            # Check if using new pointer-based ABI (a1 is a VM pointer to key, a6 buffer is used)
+            # New ABI: a1 = pointer to key in VM memory (32 bytes), a6 = out buffer
+            # Old ABI: a1 = key directly (32-bit), a6 not used for SLOAD
+            # Heuristic: if a1 >= 4 (looks like a VM pointer) and buf is used, use new ABI
+            # Otherwise fall back to old ABI
+            if a1 >= 4 and len(buf) >= 32:
+                # New pointer-based ABI
+                key_bytes = self._read(a1, 32)
+                key_int = int.from_bytes(key_bytes, "big") & MASK256
+            else:
+                # Old direct ABI: a1 = key directly
+                key_int = a1 & MASK256
+            key = storage_key(self.address, key_int)
             value = self.overlay.get(key, self.reader(key))
+            # Write the 32-byte value to the output buffer at a6 (passed as buf)
+            # The DVM will copy buf back to VM memory at a6
             return (value.to_bytes(32, "big"), value)
         if a0 == SYS_SSTORE:
-            key = storage_key(self.address, a1 & MASK256)
-            self.overlay[key] = a2 & MASK256
+            # Check if using new pointer-based ABI
+            # New ABI: a1 = pointer to key, a2 = pointer to value, a6 = buffer
+            # Old ABI: a1 = key directly, a2 = value directly
+            if a1 >= 4 and a2 >= 4:
+                # New pointer-based ABI
+                key_bytes = self._read(a1, 32)
+                key_int = int.from_bytes(key_bytes, "big") & MASK256
+                value_bytes = self._read(a2, 32)
+                value = int.from_bytes(value_bytes, "big") & MASK256
+            else:
+                # Old direct ABI: a1 = key, a2 = value (32-bit each)
+                key_int = a1 & MASK256
+                value = a2 & MASK256
+            key = storage_key(self.address, key_int)
+            self.overlay[key] = value
             return (None, 1)
         if a0 == SYS_CALLER:
             value = int.from_bytes(self.caller, "big")

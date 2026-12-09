@@ -4,6 +4,7 @@
 #define SYSCALLS_H
 
 #include "dochacoin.h"
+#include "string.h"
 
 // ECALL with register arguments: use inline asm to set all registers at once
 // DVM ABI: a0=syscall_num, a1-a4=args, a6=64-byte buffer pointer
@@ -26,24 +27,78 @@
     __asm__ volatile ("mv a1, %1; mv a2, %2; mv a3, %3; mv a4, %4; mv a6, %5; li a0, %0; ecall" :: "i"(num), "r"(a1_val), "r"(a2_val), "r"(a3_val), "r"(a4_val), "r"(a6_val) : "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "memory")
 
 // --- Storage ---
-// SLOAD/SSTORE in DVM: a1=key (32-bit integer, low word of 256-bit key), a2=value (32-bit integer)
-// a6 = pointer to 64-byte buffer for full 256-bit value
-// The DVM treats the key as a 256-bit integer with upper words = 0
+// SLOAD/SSTORE in DVM: a1=key (256-bit), a2=value (256-bit)
+// a6 = pointer to 64-byte buffer for full 256-bit value (MUST be 64-byte aligned)
+// The DVM treats the key/value as 256-bit integers (8 x 32-bit words)
+//
+// NOTE: The 64-byte buffer at a6 is REQUIRED by DVM for both SLOAD and SSTORE.
+//       It must be 64-byte aligned in VM memory.
+//       Use a local array: uint8_t buffer[64] __attribute__((aligned(64)));
 
-// sload: key (32-bit) -> a0 = value (32-bit, low word of 256-bit value)
-// The full 256-bit value is also written to the 64-byte buffer at a6
-static inline uint32_t sload(uint32_t key, vaddr_t out_buffer) {
+/// @name 256-bit Storage (preferred API)
+/// @{
+
+// sload256: Load 256-bit value from storage
+// key: pointer to u256 key in VM memory
+// out_buffer: 64-byte aligned pointer to 64-byte buffer in VM memory (32 bytes used for value)
+// Returns: low 32-bit word of value
+static inline uint32_t sload256(const u256 *key, vaddr_t out_buffer) {
     register uint32_t ret __asm__("a0");
-    DO_ECALL_6(SYS_SLOAD, key, 0, 0, 0, out_buffer);  // a1=key, a2=0, a3=0, a4=0, a6=out_buffer
+    DO_ECALL_6(SYS_SLOAD, (vaddr_t)key, 0, 0, 0, out_buffer);
     return ret;
 }
 
-// sstore: key (32-bit), value (32-bit) -> a0 = 1 on success
-static inline uint32_t sstore(uint32_t key, uint32_t value) {
+// sstore256: Store 256-bit value to storage
+// key: pointer to u256 key in VM memory
+// value: pointer to u256 value in VM memory
+// buffer: 64-byte aligned pointer to 64-byte buffer in VM memory
+// Returns: 1 on success
+static inline uint32_t sstore256(const u256 *key, const u256 *value, vaddr_t buffer) {
     register uint32_t ret __asm__("a0");
-    DO_ECALL_6(SYS_SSTORE, key, value, 0, 0, 0);  // a1=key, a2=value, a3=0, a4=0, a6=0
+    DO_ECALL_6(SYS_SSTORE, (vaddr_t)key, (vaddr_t)value, 0, 0, buffer);
     return ret;
 }
+
+/// @}
+
+/// @name 32-bit Storage (convenience for small values)
+/// @{
+
+// sload32: Load 32-bit value from storage (key upper 224 bits = 0)
+// key: 32-bit key
+// out_buffer: 64-byte aligned pointer to 64-byte buffer in VM memory
+// Returns: value low 32-bit word
+static inline uint32_t sload32(uint32_t key, vaddr_t out_buffer) {
+    register uint32_t ret __asm__("a0");
+    DO_ECALL_6(SYS_SLOAD, key, 0, 0, 0, out_buffer);
+    return ret;
+}
+
+// sstore32: Store 32-bit value to storage (key and value upper bits = 0)
+// key: 32-bit key
+// value: 32-bit value
+// buffer: 64-byte aligned pointer to 64-byte buffer in VM memory
+// Returns: 1 on success
+static inline uint32_t sstore32(uint32_t key, uint32_t value, vaddr_t buffer) {
+    register uint32_t ret __asm__("a0");
+    DO_ECALL_6(SYS_SSTORE, key, value, 0, 0, buffer);
+    return ret;
+}
+
+/// @}
+
+/// @name Deprecated API (use sload256/sstore256 or sload32/sstore32)
+/// @{
+
+// DEPRECATED: Use sload256() instead
+// This alias will be removed in a future version
+#define sload(key, out_buffer) sload256(key, out_buffer)
+
+// DEPRECATED: Use sstore256() instead
+// This alias will be removed in a future version
+#define sstore(key, value, buffer) sstore256(key, value, buffer)
+
+/// @}
 
 // --- Context ---
 // caller: out_address <- адрес вызывающего (20 bytes written to out at a6)

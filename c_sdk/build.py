@@ -3,6 +3,7 @@
 
 import contextlib
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ SDK_ROOT = Path(__file__).parent
 INCLUDE = SDK_ROOT / "include"
 LINKER = SDK_ROOT / "linker" / "rv32i.ld"
 CRT0 = SDK_ROOT / "lib" / "crt0.S"
+MEM_C = SDK_ROOT / "lib" / "mem.c"
 
 # Find GCC in PATH or tools directory
 def _find_tool(name: str) -> str:
@@ -44,35 +46,43 @@ CFLAGS = [
 
 def compile_contract(src_path: Path, out_path: Path) -> bool:
     """Compile .c to .bin (raw binary)."""
-    # Set temp directory to avoid permission issues
-    env = os.environ.copy()
-    temp_dir = SDK_ROOT.parent / "tmp_build"
-    temp_dir.mkdir(exist_ok=True)
-    env["TMP"] = str(temp_dir)
-    env["TEMP"] = str(temp_dir)
+    # Use project-local temporary directory to avoid permission issues with system temp
+    project_temp = SDK_ROOT.parent / "tmp_build"
+    project_temp.mkdir(exist_ok=True)
 
-    # First compile to ELF
-    elf_path = out_path.with_suffix('.elf')
-    cmd = [GCC, *CFLAGS, str(CRT0), str(src_path), "-o", str(elf_path)]
-    # nosemgrep: subprocess call is a build tool using controlled inputs
-    result = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    if result.returncode != 0:
-        print(f"Compilation failed:\n{result.stderr}", file=sys.stderr)
-        return False
+    # Create a unique subdirectory for this build
+    import uuid
+    build_id = uuid.uuid4().hex[:8]
+    temp_dir = project_temp / f"c-sdk-build-{build_id}"
+    temp_dir.mkdir(parents=True, exist_ok=True)
 
-    # Then extract raw binary from .text section
-    cmd = [OBJCOPY, "-O", "binary", "--only-section=.text", str(elf_path), str(out_path)]
-    # nosemgrep: subprocess call is a build tool using controlled inputs
-    result = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    if result.returncode != 0:
-        print(f"Objcopy failed:\n{result.stderr}", file=sys.stderr)
-        return False
+    try:
+        env = os.environ.copy()
+        env["TMP"] = str(temp_dir)
+        env["TEMP"] = str(temp_dir)
 
-    # Clean up ELF
-    with contextlib.suppress(BaseException):
-        elf_path.unlink()
+        # First compile to ELF
+        elf_path = temp_dir / f"{src_path.stem}.elf"
+        cmd = [GCC, *CFLAGS, str(CRT0), str(MEM_C), str(src_path), "-o", str(elf_path)]
+        # nosemgrep: subprocess call is a build tool using controlled inputs
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        if result.returncode != 0:
+            print(f"Compilation failed:\n{result.stderr}", file=sys.stderr)
+            return False
 
-    return True
+        # Then extract raw binary from .text section
+        cmd = [OBJCOPY, "-O", "binary", "--only-section=.text", str(elf_path), str(out_path)]
+        # nosemgrep: subprocess call is a build tool using controlled inputs
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        if result.returncode != 0:
+            print(f"Objcopy failed:\n{result.stderr}", file=sys.stderr)
+            return False
+
+        return True
+    finally:
+        # Clean up build directory
+        with contextlib.suppress(Exception):
+            shutil.rmtree(temp_dir)
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
